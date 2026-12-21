@@ -323,7 +323,18 @@ pub fn install(settings: &mut Value, exe: &str) -> Vec<String> {
 }
 
 pub fn settings_path() -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    settings_under(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"))
+}
+
+/// `<home>/.claude/settings.json`: `USERPROFILE` on Windows, `HOME` elsewhere
+/// (macOS and Linux have no `USERPROFILE`); an empty value is ignored.
+fn settings_under(
+    profile: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let home = profile
+        .filter(|p| !p.is_empty())
+        .or(home.filter(|h| !h.is_empty()))?;
     Some(PathBuf::from(home).join(".claude").join("settings.json"))
 }
 
@@ -511,6 +522,38 @@ mod tests {
         assert!(setup(&path, "attention", false)
             .unwrap()
             .ends_with("already installed"));
+    }
+
+    #[test]
+    fn posix_home_and_exe_paths() {
+        let p = settings_under(None, Some("/Users/pat".into())).unwrap();
+        let parts: Vec<String> = p.iter().map(|c| c.to_string_lossy().into_owned()).collect();
+        assert_eq!(parts[parts.len() - 2..], [".claude", "settings.json"]);
+        assert!(p.starts_with("/Users/pat"));
+        let empty = settings_under(Some("".into()), Some("/home/pat".into())).unwrap();
+        assert!(empty.starts_with("/home/pat"));
+        assert_eq!(settings_under(None, None), None);
+        // A fresh macOS or Linux home: no ~/.claude yet, a POSIX exe path.
+        let root = temp_root("posix");
+        let path = root.join("home").join(".claude").join("settings.json");
+        let exe = "/Users/pat/.cargo/bin/attention";
+        setup(&path, exe, false).unwrap();
+        let s: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            s["hooks"]["Stop"][0]["hooks"][0]["command"],
+            format!("{exe} hook stop")
+        );
+        assert_eq!(
+            s["hooks"]["Notification"][0]["hooks"][0]["command"],
+            format!("{exe} hook notification")
+        );
+        assert!(setup(&path, exe, false)
+            .unwrap()
+            .ends_with("already installed"));
+        // Moving the binary (e.g. to /usr/local/bin) updates in place.
+        let mut v = s.clone();
+        let moved = install(&mut v, "/usr/local/bin/attention");
+        assert!(moved.len() == 3 && moved.iter().all(|c| c.starts_with("updated")));
     }
 
     #[test]

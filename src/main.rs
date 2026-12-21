@@ -6,10 +6,13 @@ mod claude;
 mod config;
 mod digest;
 mod engine;
+mod expect;
 mod ledger;
+mod morning;
 mod oauth;
 mod orca;
 mod priority;
+mod rule;
 mod serve;
 mod tools;
 
@@ -36,9 +39,12 @@ attention: tells the user, through their main agent, when agent work went stale 
   attention pair                               one-time login code for the OAuth door
   attention oauth status|revoke                OAuth grants
   attention config                             print the effective config
+  attention rule                               print the promise-capture rule to paste into
+                                               an agent's instructions (AGENTS.md, CLAUDE.md, ...)
 
 Options: --root DIR (else ATTENTION_ROOT, else ~/.attention)
-Config: <root>/config.json (roles, wake channel, thresholds, digest, oauth); see docs/phase-2-spec.md
+Config: <root>/config.json (roles, wake channel, thresholds, digest, oauth, morning_report_at,
+  expectations); see docs/phase-2-spec.md and docs/phase-3-spec.md
 Environment (overrides the file): ATTENTION_TOKEN (serve bearer token, 16+ characters),
   ATTENTION_QUIET, ATTENTION_PERMISSION_MIN, ATTENTION_IDLE_MIN, ATTENTION_ORCA_MIN,
   ATTENTION_ORCA_WAIT_MIN, ATTENTION_OWNER_GRACE_MIN, ATTENTION_ORCA (orca),
@@ -74,6 +80,7 @@ fn main() -> ExitCode {
         "pair" => cmd_pair(args),
         "oauth" => cmd_oauth(args),
         "config" => cmd_config(args),
+        "rule" => cmd_rule(args),
         _ => Err(format!("unknown command: {command}\n\n{USAGE}")),
     };
     match result {
@@ -259,6 +266,14 @@ fn cmd_config(mut args: Vec<String>) -> Result<(), String> {
         eprintln!("{w}");
     }
     println!("{}", config.describe());
+    Ok(())
+}
+
+fn cmd_rule(mut args: Vec<String>) -> Result<(), String> {
+    let store = store(&mut args)?;
+    no_more(&args)?;
+    let config = Config::load(store.root())?;
+    print!("{}", rule::render(&config.user));
     Ok(())
 }
 

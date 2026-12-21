@@ -16,7 +16,7 @@ pub fn handle(store: &Store, config: &Config, msg: &Value, now: DateTime<Utc>) -
             "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "attention", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "The user's open-loops ledger: goals, tasks, commitments, decisions and waits. add_loop when you promise something, need a decision from the user, wait on someone, or infer a task or goal (origin inferred_by_agent); close_loop with evidence when done; remove_loop when the user says an item is wrong. new_since_last_report and mark_reported drive the daily report. Plain-code timers escalate stale items to the owner, then to the main agent."
+            "instructions": "The user's open-loops ledger: goals, tasks, commitments, decisions and waits. add_loop when the user says they will do, cancel, pay, reply to or sign up for something (kind task, origin stated_by_user, owner the user, due if mentioned), when you promise something, need a decision from the user, wait on someone, or infer a task or goal (origin inferred_by_agent); close_loop with evidence when done; remove_loop when the user says an item is wrong. new_since_last_report and mark_reported drive the daily report. Plain-code timers escalate stale items to the owner, then to the main agent."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_list() })),
