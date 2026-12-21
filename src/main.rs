@@ -120,7 +120,7 @@ fn hook(mut args: Vec<String>) -> Result<(), String> {
     let now = Utc::now();
     match args.first().map(String::as_str) {
         Some("notification") => claude::on_notification(&store, &config, &input, now),
-        Some("stop") => claude::on_stop(&store, &input, now),
+        Some("stop") => claude::on_stop(&store, &config, &input, now),
         _ => Err("usage: attention hook notification|stop".into()),
     }
 }
@@ -147,19 +147,8 @@ fn cmd_setup(mut args: Vec<String>) -> Result<(), String> {
 
 fn tick_once(store: &Store, config: &Config, dry_run: bool) -> Result<Vec<String>, String> {
     let mut orca_run = orca::cli_runner(config);
-    if dry_run {
-        let mut send = |to: &str, session: Option<&str>, text: &str| {
-            println!(
-                "--- would send to {to}{}\n{text}",
-                session.map(|s| format!(" #{s}")).unwrap_or_default()
-            );
-            Err("dry run".to_string())
-        };
-        engine::tick(store, config, &mut orca_run, &mut send, Utc::now())
-    } else {
-        let mut send = engine::lucid_sender(config);
-        engine::tick(store, config, &mut orca_run, &mut send, Utc::now())
-    }
+    let mut send = engine::lucid_sender(config);
+    engine::tick(store, config, &mut orca_run, &mut send, Utc::now(), dry_run)
 }
 
 fn cmd_tick(mut args: Vec<String>) -> Result<(), String> {

@@ -1,7 +1,9 @@
 //! The timer engine and escalation. Plain code, no LLM.
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Local, NaiveTime, Utc};
 use serde_json::json;
@@ -108,6 +110,11 @@ pub fn is_due(l: &Loop, config: &Config, now: DateTime<Utc>) -> bool {
 /// Sends one message through lucid-dream: (agent, session, text).
 pub type Sender<'a> = dyn FnMut(&str, Option<&str>, &str) -> Result<(), String> + 'a;
 
+/// How long one `lucid-dream call send` may run before it is killed.
+const SEND_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+/// A send claimed this long ago and never recorded (a crash) may be retried.
+const LEASE_MIN: i64 = 5;
+
 pub fn lucid_sender(
     config: &Config,
 ) -> impl FnMut(&str, Option<&str>, &str) -> Result<(), String> + '_ {
@@ -116,18 +123,33 @@ pub fn lucid_sender(
         if let Some(s) = session {
             args["session"] = json!(s);
         }
-        let out = quiet_command(&config.lucid)
+        let mut child = quiet_command(&config.lucid)
             .args(["call", "send", &args.to_string()])
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("{}: {e}", config.lucid))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "send failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if started.elapsed() > SEND_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("send timed out after {}s", SEND_TIMEOUT.as_secs()));
+            }
+            std::thread::sleep(StdDuration::from_millis(100));
+        };
+        if status.success() {
+            return Ok(());
         }
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut err);
+        }
+        Err(format!("send failed: {}", err.trim()))
     }
 }
 
@@ -143,26 +165,79 @@ pub fn quiet_command(program: &str) -> Command {
     c
 }
 
+/// One message the engine decided to send.
+#[derive(Debug, Clone)]
+pub struct Planned {
+    pub id: String,
+    pub stage: String,
+    pub episode: DateTime<Utc>,
+    pub to: String,
+    pub session: Option<String>,
+    pub text: String,
+}
+
 /// One pass: Orca sensor, Claude sessions that moved on, then escalation.
+///
+/// The ledger lock is held only to fold in sensor results and claim sends,
+/// and again to record them; `lucid-dream` runs with the lock released. A
+/// dry run reads the ledger, plans in memory and writes nothing.
 pub fn tick(
     store: &Store,
     config: &Config,
     orca_run: &mut orca::Runner,
     send: &mut Sender,
     now: DateTime<Utc>,
+    dry_run: bool,
 ) -> Result<Vec<String>, String> {
-    let mut report = Vec::new();
-    match orca::poll(orca_run) {
-        Ok(found) => {
-            let changed = store.with(|l| orca::apply(l, &found, now))?;
-            report.extend(changed);
+    let found = orca::poll(orca_run);
+    let prepare = |ledger: &mut Ledger| {
+        let mut report = Vec::new();
+        match &found {
+            Ok(p) => report.extend(orca::apply(ledger, p, config.owner_grace_min, now)),
+            Err(e) => report.push(format!("orca: {e} (nothing closed)")),
         }
-        Err(e) => report.push(format!("orca: {e} (nothing closed)")),
+        report.extend(close_moved_on(ledger, now));
+        let (planned, held) = plan(ledger, config, now);
+        report.extend(held);
+        (planned, report)
+    };
+    if dry_run {
+        let mut ledger = store.read()?;
+        let (planned, mut report) = prepare(&mut ledger);
+        for p in planned {
+            let session = p.session.map(|s| format!(" #{s}")).unwrap_or_default();
+            report.push(format!(
+                "would send {} to {}{session} ({}):\n{}",
+                p.id, p.to, p.stage, p.text
+            ));
+        }
+        return Ok(report);
     }
-    let moved = store.with(|l| close_moved_on(l, now))?;
-    report.extend(moved);
-    let sent = store.with(|l| escalate(l, config, send, now))?;
-    report.extend(sent);
+    let (planned, mut report) = store.with(prepare)?;
+    let results: Vec<Result<(), String>> = planned
+        .iter()
+        .map(|p| send(&p.to, p.session.as_deref(), &p.text))
+        .collect();
+    store.with(|ledger| {
+        for (p, result) in planned.iter().zip(results) {
+            let Some(l) = ledger.get_mut(&p.id) else {
+                continue;
+            };
+            l.sending_since = None;
+            match result {
+                Ok(()) => {
+                    l.escalations.push(Escalation {
+                        stage: p.stage.clone(),
+                        episode: p.episode,
+                        at: now,
+                        to: p.to.clone(),
+                    });
+                    report.push(format!("sent {} to {} ({})", p.id, p.to, p.stage));
+                }
+                Err(e) => report.push(format!("{}: {e} (will retry)", p.id)),
+            }
+        }
+    })?;
     Ok(report)
 }
 
@@ -184,16 +259,17 @@ fn sent<'a>(l: &'a Loop, stage: &str) -> Option<&'a Escalation> {
         .find(|e| e.stage == stage && e.episode == l.created)
 }
 
-fn escalate(
-    ledger: &mut Ledger,
-    config: &Config,
-    send: &mut Sender,
-    now: DateTime<Utc>,
-) -> Vec<String> {
+/// Decide what to send and claim each send with a lease, so a concurrent
+/// tick does not send it too. Returns the sends and the held lines.
+fn plan(ledger: &mut Ledger, config: &Config, now: DateTime<Utc>) -> (Vec<Planned>, Vec<String>) {
     let quiet = config.quiet_at(now);
+    let mut planned = Vec::new();
     let mut out = Vec::new();
     for l in ledger.loops.iter_mut() {
-        if !is_due(l, config, now) {
+        if !is_due(l, config, now)
+            || l.sending_since
+                .is_some_and(|s| now - s < Duration::minutes(LEASE_MIN))
+        {
             continue;
         }
         let agent_owned = l.owner != "jk" && !l.owner.starts_with("orca:");
@@ -219,21 +295,17 @@ fn escalate(
         } else {
             ("chatgpt".to_string(), None)
         };
-        let text = message(l, stage, config.owner_grace_min, now);
-        match send(&to, session.as_deref(), &text) {
-            Ok(()) => {
-                l.escalations.push(Escalation {
-                    stage: stage.into(),
-                    episode: l.created,
-                    at: now,
-                    to: to.clone(),
-                });
-                out.push(format!("sent {} to {to} ({stage})", l.id));
-            }
-            Err(e) => out.push(format!("{}: {e} (will retry)", l.id)),
-        }
+        l.sending_since = Some(now);
+        planned.push(Planned {
+            id: l.id.clone(),
+            stage: stage.into(),
+            episode: l.created,
+            to,
+            session,
+            text: message(l, stage, config.owner_grace_min, now),
+        });
     }
-    out
+    (planned, out)
 }
 
 fn age(d: Duration) -> String {
@@ -296,7 +368,7 @@ mod tests {
             sent.push((to.to_string(), session.map(String::from), text.to_string()));
             Ok(())
         };
-        tick(s, c, &mut no_orca, &mut send, now).unwrap();
+        tick(s, c, &mut no_orca, &mut send, now, false).unwrap();
         sent
     }
 
@@ -403,8 +475,97 @@ mod tests {
         l.snoozed_until = None;
         let s = store_with(vec![l]);
         let mut fail = |_: &str, _: Option<&str>, _: &str| Err("down".to_string());
-        let report = tick(&s, &c, &mut no_orca, &mut fail, start + Duration::hours(5)).unwrap();
+        let report = tick(
+            &s,
+            &c,
+            &mut no_orca,
+            &mut fail,
+            start + Duration::hours(5),
+            false,
+        )
+        .unwrap();
         assert!(report.iter().any(|r| r.contains("will retry")));
         assert_eq!(run(&s, &c, start + Duration::hours(5)).len(), 1);
+    }
+
+    #[test]
+    fn lock_is_released_while_sending() {
+        let start = t("2026-12-21T02:00:00Z");
+        let mut a = Loop::new("att-1".into(), "goal", "a", "jk", start);
+        a.due = Some(start);
+        let s = store_with(vec![a]);
+        let c = Config::default();
+        let now = start + Duration::minutes(1);
+        let mut slow = |_: &str, _: Option<&str>, _: &str| {
+            // Another writer (a hook) gets the lock at once and its write survives.
+            let began = std::time::Instant::now();
+            s.with(|l| {
+                let id = l.new_id();
+                l.loops
+                    .push(Loop::new(id, "goal", "from a hook", "jk", now));
+            })
+            .unwrap();
+            assert!(began.elapsed() < StdDuration::from_secs(1), "lock was held");
+            // While this send runs, a second tick must not send it again.
+            let mut again = |_: &str, _: Option<&str>, _: &str| -> Result<(), String> {
+                panic!("duplicate send while the first is in flight")
+            };
+            tick(&s, &c, &mut no_orca, &mut again, now, false).unwrap();
+            std::thread::sleep(StdDuration::from_millis(200));
+            Ok(())
+        };
+        tick(&s, &c, &mut no_orca, &mut slow, now, false).unwrap();
+        let ledger = s.read().unwrap();
+        assert_eq!(ledger.loops.len(), 2, "the hook's write was not lost");
+        assert_eq!(ledger.loops[0].escalations.len(), 1);
+        assert_eq!(ledger.loops[0].sending_since, None);
+        assert!(!s.root().join("loops.lock").exists());
+    }
+
+    #[test]
+    fn dry_run_changes_nothing() {
+        let start = t("2026-12-21T02:00:00Z");
+        let mut a = Loop::new("att-1".into(), "goal", "due", "jk", start);
+        a.due = Some(start);
+        let mut b = Loop::new("att-2".into(), "waiting-on", "moved", "jk", start);
+        let root = temp_root("dry");
+        let transcript = root.join("t.jsonl");
+        std::fs::write(
+            &transcript,
+            r#"{"type":"user","timestamp":"2026-12-21T03:00:00Z"}"#,
+        )
+        .unwrap();
+        b.transcript = Some(transcript.to_string_lossy().into_owned());
+        let s = store_with(vec![a, b]);
+        let before = std::fs::read(s.root().join("loops.json")).unwrap();
+        let orca = |args: &[&str]| -> Result<String, String> {
+            match args[1] {
+                "list" => Ok(r#"{"ok":true,"result":{"bots":[{"name":"PM"}]}}"#.into()),
+                _ => Ok(r#"{"ok":true,"result":{"items":[{"number":1,"status":"needs_you","title":"x"}]}}"#.into()),
+            }
+        };
+        let mut never = |_: &str, _: Option<&str>, _: &str| -> Result<(), String> {
+            panic!("a dry run sends nothing")
+        };
+        let c = Config::default();
+        let report = tick(
+            &s,
+            &c,
+            &mut { orca },
+            &mut never,
+            start + Duration::hours(5),
+            true,
+        )
+        .unwrap();
+        assert!(report.iter().any(|r| r.starts_with("opened")), "{report:?}");
+        assert!(
+            report.iter().any(|r| r.starts_with("closed att-2")),
+            "{report:?}"
+        );
+        assert!(
+            report.iter().any(|r| r.starts_with("would send att-1")),
+            "{report:?}"
+        );
+        assert_eq!(std::fs::read(s.root().join("loops.json")).unwrap(), before);
     }
 }

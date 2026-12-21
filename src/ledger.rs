@@ -55,6 +55,9 @@ pub struct Loop {
     pub snoozed_until: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub escalations: Vec<Escalation>,
+    /// A send claimed for this loop and not yet recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sending_since: Option<DateTime<Utc>>,
 }
 
 impl Loop {
@@ -77,6 +80,7 @@ impl Loop {
             transcript: None,
             snoozed_until: None,
             escalations: Vec::new(),
+            sending_since: None,
         }
     }
 
@@ -151,8 +155,27 @@ impl Store {
         let temp = self.root.join("loops.json.tmp");
         let text = serde_json::to_string_pretty(&ledger).map_err(|e| e.to_string())?;
         fs::write(&temp, text).map_err(|e| e.to_string())?;
-        fs::rename(&temp, self.file()).map_err(|e| e.to_string())?;
+        replace(&temp, &self.file())?;
         Ok(out)
+    }
+}
+
+/// Atomically put `temp` in place of `target`, which may exist. Rust's
+/// `fs::rename` replaces an existing file on every platform (on Windows it is
+/// `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`); a reader or a virus
+/// scanner holding the target open for a moment can still make Windows
+/// refuse, so that case is retried briefly.
+fn replace(temp: &Path, target: &Path) -> Result<(), String> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(temp, target) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && tries < 40 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("{}: {e}", target.display())),
+        }
     }
 }
 
@@ -248,6 +271,27 @@ pub mod tests {
         let ledger = store.read().unwrap();
         assert_eq!(ledger.loops[0].id, "att-1");
         assert!(!store.root().join("loops.lock").exists());
+    }
+
+    #[test]
+    fn many_writes_replace_an_existing_file() {
+        let store = Store::new(temp_root("overwrite"));
+        let now = t("2026-12-21T00:00:00Z");
+        for i in 0..50 {
+            store
+                .with(|l| {
+                    let id = l.new_id();
+                    l.loops
+                        .push(Loop::new(id, "goal", &format!("n{i}"), "jk", now));
+                })
+                .unwrap();
+            // A reader holding the file open must not block the next write.
+            let _held = fs::File::open(store.root().join("loops.json")).unwrap();
+        }
+        let ledger = store.read().unwrap();
+        assert_eq!(ledger.loops.len(), 50);
+        assert_eq!(ledger.loops[49].title, "n49");
+        assert!(!store.root().join("loops.json.tmp").exists());
     }
 
     #[test]

@@ -192,16 +192,37 @@ pub fn on_notification(
     Ok(())
 }
 
-/// `attention hook stop`: the turn ended, so nothing it was blocked on is
-/// still pending; a new question opens a new loop at the next idle_prompt.
-pub fn on_stop(store: &Store, input: &Value, now: DateTime<Utc>) -> Result<(), String> {
-    let Some(sid) = input["session_id"].as_str().filter(|s| !s.is_empty()) else {
+/// `attention hook stop`: the turn ended, so a permission prompt is over.
+/// The turn's last message decides the idle loop: still asking JK keeps it
+/// (a different question starts a new episode), anything else closes it.
+pub fn on_stop(
+    store: &Store,
+    config: &Config,
+    input: &Value,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let (sid, who) = label(config, input);
+    if sid.is_empty() {
         return Ok(());
-    };
+    }
+    let transcript = input["transcript_path"].as_str().unwrap_or("");
+    let ask = asks_jk(&last_assistant_text(transcript));
     store.with(|ledger| {
-        for key in [format!("claude:perm:{sid}"), format!("claude:idle:{sid}")] {
-            if let Some(l) = ledger.by_key(&key) {
-                l.close("turn ended", now);
+        if let Some(l) = ledger.by_key(&format!("claude:perm:{sid}")) {
+            l.close("turn ended", now);
+        }
+        let key = format!("claude:idle:{sid}");
+        match ask {
+            Some(ask) => {
+                let title = format!("{who}: {ask}");
+                let changed = ledger.by_key(&key).is_some_and(|l| l.title != title);
+                let what = ("decision-needed", "idle_prompt", title);
+                upsert(ledger, &key, what, input, changed, now);
+            }
+            None => {
+                if let Some(l) = ledger.by_key(&key) {
+                    l.close("turn ended with nothing for JK", now);
+                }
             }
         }
     })
@@ -374,7 +395,7 @@ mod tests {
             now + Duration::minutes(3),
             "each prompt is a new episode"
         );
-        on_stop(&store, &input, now + Duration::minutes(4)).unwrap();
+        on_stop(&store, &config, &input, now + Duration::minutes(4)).unwrap();
         assert_eq!(
             store.read().unwrap().loops[0].close_evidence.as_deref(),
             Some("turn ended")
@@ -454,5 +475,47 @@ mod tests {
         assert!(setup(&path, "attention", false)
             .unwrap()
             .ends_with("already installed"));
+    }
+
+    #[test]
+    fn stop_keeps_a_loop_that_still_asks_and_closes_one_that_does_not() {
+        let root = temp_root("stop");
+        let store = Store::new(root.clone());
+        let config = Config::default();
+        let now = t("2026-12-21T02:00:00Z");
+        let input = |path: &str| {
+            json!({ "session_id": "s7654321", "cwd": "/w/attention",
+            "notification_type": "idle_prompt", "transcript_path": path })
+        };
+        let asking = transcript(
+            &root,
+            &[said("ON YOU: approve merge", "2026-12-21T01:59:00Z")],
+        );
+        on_notification(&store, &config, &input(&asking), now).unwrap();
+        let first = store.read().unwrap().loops[0].clone();
+
+        // Stop on a turn that still asks the same thing: kept, same episode.
+        on_stop(&store, &config, &input(&asking), now + Duration::minutes(5)).unwrap();
+        let kept = store.read().unwrap().loops[0].clone();
+        assert!(kept.is_open());
+        assert_eq!(kept.created, first.created);
+        assert_eq!(kept.last_activity, now + Duration::minutes(5));
+
+        // Stop on a turn that asks something new: kept, new episode.
+        let other = transcript(&root, &[said("Which broker?", "2026-12-21T02:09:00Z")]);
+        on_stop(&store, &config, &input(&other), now + Duration::minutes(10)).unwrap();
+        let l = store.read().unwrap().loops[0].clone();
+        assert!(l.is_open() && l.title.ends_with("Which broker?"));
+        assert_eq!(l.created, now + Duration::minutes(10));
+
+        // Stop on a turn with no question: closed.
+        let done = transcript(&root, &[said("Merged. All green.", "2026-12-21T02:19:00Z")]);
+        on_stop(&store, &config, &input(&done), now + Duration::minutes(20)).unwrap();
+        let l = store.read().unwrap().loops[0].clone();
+        assert_eq!(
+            l.close_evidence.as_deref(),
+            Some("turn ended with nothing for JK")
+        );
+        assert_eq!(store.read().unwrap().loops.len(), 1);
     }
 }
