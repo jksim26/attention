@@ -151,7 +151,8 @@ pub fn tick(
     let found = orca::poll(orca_run);
     let (readings, digest_report) = digest::read_all(config);
     let prepare = |ledger: &mut Ledger| {
-        let mut report = digest_report.clone();
+        let mut report = config.upgrade_warnings(ledger);
+        report.extend(digest_report.iter().cloned());
         match &found {
             Ok(p) => report.extend(orca::apply(ledger, p, config, now)),
             Err(e) => report.push(format!("orca: {e} (nothing closed)")),
@@ -272,7 +273,7 @@ fn plan(ledger: &mut Ledger, config: &Config, now: DateTime<Utc>) -> (Vec<Planne
         {
             continue;
         }
-        let nudge = config.nudges(&l.owner) && !l.urgent;
+        let nudge = config.nudges(&l.owner) && !l.urgent && !l.waits_on_user();
         if nudge && sent(l, "owner").is_none() {
             let (agent, session) = match l.owner.split_once('#') {
                 Some((a, s)) => (a.to_string(), Some(s.to_string())),
@@ -817,6 +818,39 @@ mod tests {
             "{report:?}"
         );
         assert_eq!(std::fs::read(s.root().join("loops.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn tick_reports_the_missing_config_upgrade_path() {
+        let start = t("2026-12-21T02:00:00Z");
+        let mut legacy = Loop::new("att-1".into(), "waiting-on", "x", "owner", start);
+        legacy.rule = Some("permission_prompt".into());
+        let s = store_with(vec![legacy]);
+        let mut never = |_: &str, _: Option<&str>, _: &str| -> Result<(), String> {
+            panic!("nothing is configured to receive it")
+        };
+        let report = tick(
+            &s,
+            &Config::default(),
+            &mut no_orca,
+            &mut never,
+            start + Duration::hours(1),
+            false,
+        )
+        .unwrap();
+        assert!(
+            report.iter().any(|r| r.contains("no config.json")),
+            "{report:?}"
+        );
+        assert!(
+            report.iter().any(|r| r.contains("owned by \"owner\"")),
+            "{report:?}"
+        );
+        // Even with user left at its default, a legacy sensor loop goes to the
+        // main agent, never to an "agent" named after the old user.
+        let sent = run(&s, &cfg(), start + Duration::hours(1));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "main");
     }
 
     #[test]

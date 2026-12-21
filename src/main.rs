@@ -215,6 +215,9 @@ fn cmd_serve(mut args: Vec<String>) -> Result<(), String> {
         .as_deref()
         .map(|r| oauth::Door::new(r, &config.oauth_redirect_prefixes))
         .transpose()?;
+    for w in config.upgrade_warnings(&Store::new(root.clone()).read()?) {
+        eprintln!("attention: {w}");
+    }
     serve::run(root, &bind, token, door, |store| {
         let config = match Config::load(store.root()) {
             Ok(c) => c,
@@ -251,7 +254,11 @@ fn cmd_oauth(mut args: Vec<String>) -> Result<(), String> {
 fn cmd_config(mut args: Vec<String>) -> Result<(), String> {
     let store = store(&mut args)?;
     no_more(&args)?;
-    println!("{}", Config::load(store.root())?.describe());
+    let config = Config::load(store.root())?;
+    for w in config.upgrade_warnings(&store.read()?) {
+        eprintln!("{w}");
+    }
+    println!("{}", config.describe());
     Ok(())
 }
 

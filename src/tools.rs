@@ -227,6 +227,26 @@ fn apply(l: &mut Loop, args: &Value, ledger: &Ledger, now: DateTime<Utc>) -> Res
     Ok(())
 }
 
+/// A goal may not end while open items still serve it, unless those items
+/// end in the same call (`ids` lists every item being ended).
+fn refuse_open_children(ledger: &Ledger, ids: &[String]) -> Result<(), String> {
+    for id in ids {
+        let children: Vec<&str> = ledger
+            .loops
+            .iter()
+            .filter(|l| l.is_open() && l.goal_id.as_deref() == Some(id) && !ids.contains(&l.id))
+            .map(|l| l.id.as_str())
+            .collect();
+        if !children.is_empty() {
+            return Err(format!(
+                "{id} still has open items: {}. Close, remove or relink them (update_loop goal_id null) first, or remove them in the same call",
+                children.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// An item as a tool shows it: its fields plus its computed priority.
 fn view(l: &Loop, ledger: &Ledger, now: DateTime<Utc>) -> Value {
     let (score, why) = priority(l, ledger, now);
@@ -304,10 +324,14 @@ pub fn call(
             let id = text(args, "id").ok_or("id is required")?;
             let evidence = text(args, "evidence").ok_or("evidence is required to close a loop")?;
             store.with(|ledger| {
-                let l = ledger.get_mut(&id).ok_or(format!("no loop {id}"))?;
-                if !l.is_open() {
-                    return Err(format!("{id} is already closed"));
+                let open = ledger.loops.iter().find(|l| l.id == id).map(Loop::is_open);
+                match open {
+                    None => return Err(format!("no loop {id}")),
+                    Some(false) => return Err(format!("{id} is already closed")),
+                    Some(true) => {}
                 }
+                refuse_open_children(ledger, std::slice::from_ref(&id))?;
+                let l = ledger.get_mut(&id).expect("checked");
                 l.close(&evidence, now);
                 Ok(pretty(&serde_json::to_value(&*l).unwrap_or_default()))
             })?
@@ -342,6 +366,7 @@ pub fn call(
                 if !bad.is_empty() {
                     return Err(format!("not open, nothing struck: {}", bad.join(", ")));
                 }
+                refuse_open_children(ledger, &ids)?;
                 for id in &ids {
                     let l = ledger.get_mut(id).expect("checked");
                     l.close(&evidence, now);
@@ -678,6 +703,104 @@ mod tests {
             ledger.loops[2].close_evidence.as_deref(),
             Some("struck out by the user")
         );
+    }
+
+    #[test]
+    fn a_goal_with_open_items_cannot_be_closed_or_removed() {
+        let (s, c) = setup();
+        let now = t("2026-12-21T00:00:00Z");
+        ok(
+            &s,
+            &c,
+            "add_loop",
+            json!({ "kind": "goal", "title": "g", "owner": "user" }),
+            now,
+        );
+        ok(
+            &s,
+            &c,
+            "add_loop",
+            json!({ "kind": "task", "title": "a", "owner": "user", "goal_id": "att-1" }),
+            now,
+        );
+        ok(
+            &s,
+            &c,
+            "add_loop",
+            json!({ "kind": "task", "title": "b", "owner": "user", "goal_id": "att-1" }),
+            now,
+        );
+        let e = err(
+            &s,
+            &c,
+            "close_loop",
+            json!({ "id": "att-1", "evidence": "done" }),
+            now,
+        );
+        assert!(e.contains("att-2, att-3"), "{e}");
+        let e = err(&s, &c, "remove_loop", json!({ "id": "att-1" }), now);
+        assert!(e.contains("att-2, att-3"), "{e}");
+        let e = err(
+            &s,
+            &c,
+            "remove_loop",
+            json!({ "ids": ["att-1", "att-2"] }),
+            now,
+        );
+        assert!(e.contains("att-3") && !e.contains("att-2,"), "{e}");
+        assert!(
+            s.read().unwrap().loops.iter().all(Loop::is_open),
+            "nothing changed"
+        );
+        // Ending the children first, or in the same call, lets the goal end.
+        ok(
+            &s,
+            &c,
+            "close_loop",
+            json!({ "id": "att-2", "evidence": "done" }),
+            now,
+        );
+        ok(
+            &s,
+            &c,
+            "update_loop",
+            json!({ "id": "att-3", "goal_id": null }),
+            now,
+        );
+        ok(
+            &s,
+            &c,
+            "close_loop",
+            json!({ "id": "att-1", "evidence": "done" }),
+            now,
+        );
+        ok(
+            &s,
+            &c,
+            "add_loop",
+            json!({ "kind": "goal", "title": "g2", "owner": "user" }),
+            now,
+        );
+        ok(
+            &s,
+            &c,
+            "add_loop",
+            json!({ "kind": "task", "title": "c", "owner": "user", "goal_id": "att-4" }),
+            now,
+        );
+        ok(
+            &s,
+            &c,
+            "remove_loop",
+            json!({ "ids": ["att-4", "att-5"] }),
+            now,
+        );
+        let ledger = s.read().unwrap();
+        assert!(ledger
+            .loops
+            .iter()
+            .filter(|l| l.id != "att-3")
+            .all(|l| !l.is_open()));
     }
 
     #[test]

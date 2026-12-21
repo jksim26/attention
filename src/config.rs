@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Local, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::ledger::Ledger;
+
 /// One digest trigger: exactly one of `file`, `dir`, `command`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +52,8 @@ pub struct Config {
     pub orca: String,
     /// lucid-dream's store, read only, for Claude session numbers.
     pub lucid_root: Option<PathBuf>,
+    /// Whether `<root>/config.json` existed when this was loaded.
+    pub from_file: bool,
 }
 
 impl Default for Config {
@@ -79,6 +83,7 @@ impl Default for Config {
             ],
             orca: "orca".into(),
             lucid_root: None,
+            from_file: false,
         }
     }
 }
@@ -133,13 +138,14 @@ impl Config {
     /// Defaults, then `<root>/config.json`, then the environment.
     pub fn load(root: &Path) -> Result<Config, String> {
         let path = root.join("config.json");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+        let (text, from_file) = match std::fs::read_to_string(&path) {
+            Ok(t) => (t, true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("{}".into(), false),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         let mut c = Config::from_json(text.trim_start_matches('\u{feff}'))
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        c.from_file = from_file;
         c.apply_env(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))?;
         Ok(c)
     }
@@ -188,6 +194,7 @@ impl Config {
                 .unwrap_or(d.oauth_redirect_prefixes),
             orca: d.orca,
             lucid_root: None,
+            from_file: false,
         };
         Ok(c)
     }
@@ -216,6 +223,37 @@ impl Config {
         }
         self.lucid_root = env("LUCID_ROOT").map(PathBuf::from);
         Ok(())
+    }
+
+    /// Problems an upgraded ledger would hit silently with this config: no
+    /// config file beside existing loops, or sensor loops (always made for
+    /// the user) owned by a name other than `user`, which means the user's
+    /// name changed and those loops would now look agent-owned.
+    pub fn upgrade_warnings(&self, ledger: &Ledger) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.from_file && !ledger.loops.is_empty() {
+            out.push(format!(
+                "warning: no config.json beside an existing ledger: user is \"{}\", no main_agent, \
+no wake_channel and no ask_prefixes, so nothing reaches the user. Write <root>/config.json (see docs/phase-2-spec.md).",
+                self.user
+            ));
+        }
+        let mut names: Vec<&str> = ledger
+            .loops
+            .iter()
+            .filter(|l| l.is_open() && l.waits_on_user() && l.owner != self.user)
+            .map(|l| l.owner.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            out.push(format!(
+                "warning: open sensor loops are owned by \"{name}\" but user is \"{}\"; \
+set \"user\": \"{name}\" in config.json or they are treated as agent-owned.",
+                self.user
+            ));
+        }
+        out
     }
 
     pub fn quiet_at(&self, now: DateTime<Utc>) -> bool {
@@ -348,6 +386,35 @@ mod tests {
         assert!(c
             .apply_env(|k| (k == "ATTENTION_IDLE_MIN").then(|| "x".to_string()))
             .is_err());
+    }
+
+    #[test]
+    fn missing_config_beside_a_phase_1_ledger_warns() {
+        use crate::ledger::Loop;
+        let root = temp_root("upgrade");
+        let c = Config::load(&root).unwrap();
+        assert!(!c.from_file);
+        let mut ledger = Ledger::default();
+        assert!(
+            c.upgrade_warnings(&ledger).is_empty(),
+            "fresh install: quiet"
+        );
+        let now = chrono::Utc::now();
+        let mut legacy = Loop::new("att-1".into(), "waiting-on", "x", "owner", now);
+        legacy.rule = Some("idle_prompt".into());
+        ledger.loops.push(legacy);
+        let w = c.upgrade_warnings(&ledger);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("no config.json"));
+        assert!(w[1].contains("\"owner\"") && w[1].contains("\"user\""));
+        // With a config naming the legacy owner, no warning.
+        std::fs::write(root.join("config.json"), r#"{"user":"owner"}"#).unwrap();
+        let c = Config::load(&root).unwrap();
+        assert!(c.from_file && c.upgrade_warnings(&ledger).is_empty());
+        // Agent-owned loops without a sensor rule never warn.
+        ledger.loops[0].rule = None;
+        ledger.loops[0].owner = "builder".into();
+        assert!(c.upgrade_warnings(&ledger).is_empty());
     }
 
     #[test]

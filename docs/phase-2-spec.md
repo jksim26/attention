@@ -54,6 +54,15 @@ and override the file.
 | `digest` | Section 3. |
 | `oauth` | Section 5. |
 
+Upgrading a Phase 1 ledger: defaults carry no names, so an existing ledger
+needs a `config.json` whose `user` is the owner name its sensor loops
+already carry (and `main_agent`, `wake_channel`, `ask_prefixes`). Until then
+`tick`, `serve` (at start and every tick) and `attention config` print a
+warning when `config.json` is missing beside a non-empty ledger, and when
+open sensor loops (rules `permission_prompt`, `idle_prompt`,
+`orca_needs_you`, which are always made for the user) are owned by a name
+other than `user`, naming that owner.
+
 ## 2. Two-level ledger: goals and tasks
 
 New kind `task`. Kinds are now `goal`, `task`, `commitment`,
@@ -117,8 +126,11 @@ Validation: `goal_id` must name an open goal and cannot be set on a goal;
 `progress_metric` and `progress` only on goals; `reversible_default` is
 refused on a `risk` item and when the text mentions money, deleting or
 sending (`pay`, `buy`, `sell`, `transfer`, `money`, `delete`, `remove`,
-`send`, `email`, `post`, `publish`); closing a goal does not close its
-tasks, and a goal with open linked items cannot change kind.
+`send`, `email`, `post`, `publish`); a goal with open linked items cannot be
+closed (`close_loop`) or struck (`remove_loop`): the error lists the open
+item ids, which must be closed, struck or relinked (`goal_id: null`) first,
+or struck in the same `remove_loop` call. Such a goal cannot change kind
+either.
 
 ## 3. Digest wake
 

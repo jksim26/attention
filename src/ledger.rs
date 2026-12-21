@@ -135,6 +135,14 @@ impl Loop {
         self.created_at.unwrap_or(self.created)
     }
 
+    /// Sensor loops that always wait on the user, whatever `owner` says.
+    pub fn waits_on_user(&self) -> bool {
+        matches!(
+            self.rule.as_deref(),
+            Some("permission_prompt" | "idle_prompt" | "orca_needs_you")
+        )
+    }
+
     pub fn is_open(&self) -> bool {
         self.status != "closed"
     }
@@ -389,7 +397,7 @@ pub mod tests {
             store.root().join("loops.json"),
             r#"{"next":1,"loops":[{"id":"att-1","kind":"goal","title":"a","owner":"x",
             "created":"2026-12-01T00:00:00Z","last_activity":"2026-12-01T00:00:00Z","status":"open",
-            "escalations":[{"stage":"jk","episode":"2026-12-01T00:00:00Z","at":"2026-12-01T01:00:00Z","to":"y"}]}]}"#,
+            "escalations":[{"stage":"owner-name","episode":"2026-12-01T00:00:00Z","at":"2026-12-01T01:00:00Z","to":"y"}]}]}"#,
         )
         .unwrap();
         let l = &store.read().unwrap().loops[0];
