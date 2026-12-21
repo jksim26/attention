@@ -1,103 +1,31 @@
 //! The timer engine and escalation. Plain code, no LLM.
 
+use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{DateTime, Duration, Local, NaiveTime, Utc};
+use chrono::{DateTime, Duration, Local, Utc};
 use serde_json::json;
 
 use crate::claude;
+use crate::config::Config;
+use crate::digest;
 use crate::ledger::{Escalation, Ledger, Loop, Store};
 use crate::orca;
-
-pub struct Config {
-    pub permission_min: i64,
-    pub idle_min: i64,
-    pub orca_min: i64,
-    pub orca_wait_min: i64,
-    pub owner_grace_min: i64,
-    /// Local start and end of quiet hours; `None` is never quiet.
-    pub quiet: Option<(NaiveTime, NaiveTime)>,
-    /// Command used as `<lucid> call send <json>`.
-    pub lucid: String,
-    pub orca: String,
-    /// lucid-dream's store, read only, for session numbers.
-    pub lucid_root: Option<PathBuf>,
-}
-
-impl Default for Config {
-    fn default() -> Config {
-        Config {
-            permission_min: 15,
-            idle_min: 120,
-            orca_min: 240,
-            orca_wait_min: 24 * 60,
-            owner_grace_min: 60,
-            quiet: None,
-            lucid: "lucid-dream".into(),
-            orca: "orca".into(),
-            lucid_root: None,
-        }
-    }
-}
-
-impl Config {
-    pub fn from_env() -> Result<Config, String> {
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let mins = |k: &str, d: i64| -> Result<i64, String> {
-            env(k).map_or(Ok(d), |v| {
-                v.trim().parse().map_err(|_| format!("{k} must be minutes"))
-            })
-        };
-        let d = Config::default();
-        Ok(Config {
-            permission_min: mins("ATTENTION_PERMISSION_MIN", d.permission_min)?,
-            idle_min: mins("ATTENTION_IDLE_MIN", d.idle_min)?,
-            orca_min: mins("ATTENTION_ORCA_MIN", d.orca_min)?,
-            orca_wait_min: mins("ATTENTION_ORCA_WAIT_MIN", d.orca_wait_min)?,
-            owner_grace_min: mins("ATTENTION_OWNER_GRACE_MIN", d.owner_grace_min)?,
-            quiet: parse_quiet(&env("ATTENTION_QUIET").unwrap_or("23:00-08:00".into()))?,
-            lucid: env("ATTENTION_LUCID").unwrap_or(d.lucid),
-            orca: env("ATTENTION_ORCA").unwrap_or(d.orca),
-            lucid_root: env("LUCID_ROOT").map(PathBuf::from),
-        })
-    }
-
-    fn quiet_at(&self, now: DateTime<Utc>) -> bool {
-        self.quiet
-            .is_some_and(|(a, b)| in_window(now.with_timezone(&Local).time(), a, b))
-    }
-}
-
-pub fn parse_quiet(text: &str) -> Result<Option<(NaiveTime, NaiveTime)>, String> {
-    if text.trim() == "off" {
-        return Ok(None);
-    }
-    let bad = || format!("ATTENTION_QUIET must be HH:MM-HH:MM or off, not {text}");
-    let (a, b) = text.trim().split_once('-').ok_or_else(bad)?;
-    let p = |s: &str| NaiveTime::parse_from_str(s.trim(), "%H:%M").map_err(|_| bad());
-    Ok(Some((p(a)?, p(b)?)))
-}
-
-/// Whether `t` is in [start, end), wrapping past midnight.
-pub fn in_window(t: NaiveTime, start: NaiveTime, end: NaiveTime) -> bool {
-    if start <= end {
-        start <= t && t < end
-    } else {
-        t >= start || t < end
-    }
-}
+use crate::priority::priority;
 
 pub fn is_due(l: &Loop, config: &Config, now: DateTime<Utc>) -> bool {
     if !l.is_open() || l.snoozed_until.is_some_and(|s| s > now) {
         return false;
     }
-    if l.due.is_some_and(|d| d <= now) || l.check_back_at.is_some_and(|c| c <= now) {
+    if l.urgent || l.due.is_some_and(|d| d <= now) || l.check_back_at.is_some_and(|c| c <= now) {
         return true;
     }
     let past = |since: DateTime<Utc>, min: i64| now - since >= Duration::minutes(min);
+    if l.reversible_default.is_some() && past(l.created_at(), config.reversible_stale_min) {
+        return true;
+    }
     match l.rule.as_deref() {
         Some("permission_prompt") => past(l.created, config.permission_min),
         Some("idle_prompt") => past(l.created, config.idle_min),
@@ -107,49 +35,69 @@ pub fn is_due(l: &Loop, config: &Config, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// Sends one message through lucid-dream: (agent, session, text).
+/// Sends one wake: (agent, session, text).
 pub type Sender<'a> = dyn FnMut(&str, Option<&str>, &str) -> Result<(), String> + 'a;
 
-/// How long one `lucid-dream call send` may run before it is killed.
+/// How long one wake-channel send may run before it is killed.
 const SEND_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 /// A send claimed this long ago and never recorded (a crash) may be retried.
 const LEASE_MIN: i64 = 5;
 
-pub fn lucid_sender(
+/// Run `argv` with no stdin and a time limit; stdout on exit 0.
+pub fn run_command(argv: &[String], timeout: StdDuration) -> Result<String, String> {
+    let (program, args) = argv.split_first().ok_or("empty command")?;
+    let mut child = quiet_command(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    // Drain stdout on a thread so a chatty command cannot fill the pipe and hang.
+    let mut stdout = child.stdout.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{program} timed out after {}s", timeout.as_secs()));
+        }
+        std::thread::sleep(StdDuration::from_millis(50));
+    };
+    let out = reader.join().unwrap_or_default();
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&out).into_owned());
+    }
+    let mut err = String::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut err);
+    }
+    Err(format!("{program} failed: {}", err.trim()))
+}
+
+/// Sends through the configured wake channel: `<argv...> <json>`.
+pub fn wake_sender(
     config: &Config,
 ) -> impl FnMut(&str, Option<&str>, &str) -> Result<(), String> + '_ {
     move |to, session, text| {
-        let mut args = json!({ "to": to, "text": text });
+        if config.wake_channel.is_empty() {
+            return Err("no wake_channel configured".into());
+        }
+        let mut payload = json!({ "to": to, "text": text });
         if let Some(s) = session {
-            args["session"] = json!(s);
+            payload["session"] = json!(s);
         }
-        let mut child = quiet_command(&config.lucid)
-            .args(["call", "send", &args.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("{}: {e}", config.lucid))?;
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                break status;
-            }
-            if started.elapsed() > SEND_TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("send timed out after {}s", SEND_TIMEOUT.as_secs()));
-            }
-            std::thread::sleep(StdDuration::from_millis(100));
-        };
-        if status.success() {
-            return Ok(());
-        }
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
-        }
-        Err(format!("send failed: {}", err.trim()))
+        let mut argv = config.wake_channel.clone();
+        argv.push(payload.to_string());
+        run_command(&argv, SEND_TIMEOUT).map(|_| ())
     }
 }
 
@@ -165,21 +113,32 @@ pub fn quiet_command(program: &str) -> Command {
     c
 }
 
+/// What a planned message is about, so its result can be recorded.
+#[derive(Debug, Clone)]
+pub enum What {
+    /// Escalations: (loop id, stage, episode). `batch` marks the non-urgent
+    /// batch to the main agent, which sets the batch clock.
+    Loops {
+        items: Vec<(String, String, DateTime<Utc>)>,
+        batch: bool,
+    },
+    /// A digest wake: the trigger readings it acts on.
+    Digest(Vec<(String, String)>),
+}
+
 /// One message the engine decided to send.
 #[derive(Debug, Clone)]
 pub struct Planned {
-    pub id: String,
-    pub stage: String,
-    pub episode: DateTime<Utc>,
+    pub what: What,
     pub to: String,
     pub session: Option<String>,
     pub text: String,
 }
 
-/// One pass: Orca sensor, Claude sessions that moved on, then escalation.
+/// One pass: Orca sensor, Claude sessions that moved on, digest, escalation.
 ///
 /// The ledger lock is held only to fold in sensor results and claim sends,
-/// and again to record them; `lucid-dream` runs with the lock released. A
+/// and again to record them; the wake channel runs with the lock released. A
 /// dry run reads the ledger, plans in memory and writes nothing.
 pub fn tick(
     store: &Store,
@@ -190,15 +149,20 @@ pub fn tick(
     dry_run: bool,
 ) -> Result<Vec<String>, String> {
     let found = orca::poll(orca_run);
+    let (readings, digest_report) = digest::read_all(config);
     let prepare = |ledger: &mut Ledger| {
-        let mut report = Vec::new();
+        let mut report = config.upgrade_warnings(ledger);
+        report.extend(digest_report.iter().cloned());
         match &found {
-            Ok(p) => report.extend(orca::apply(ledger, p, config.owner_grace_min, now)),
+            Ok(p) => report.extend(orca::apply(ledger, p, config, now)),
             Err(e) => report.push(format!("orca: {e} (nothing closed)")),
         }
         report.extend(close_moved_on(ledger, now));
-        let (planned, held) = plan(ledger, config, now);
+        let (mut planned, held) = plan(ledger, config, now);
         report.extend(held);
+        let (wake, notes) = digest::plan(ledger, config, &readings, LEASE_MIN, now);
+        report.extend(notes);
+        planned.extend(wake);
         (planned, report)
     };
     if dry_run {
@@ -206,10 +170,7 @@ pub fn tick(
         let (planned, mut report) = prepare(&mut ledger);
         for p in planned {
             let session = p.session.map(|s| format!(" #{s}")).unwrap_or_default();
-            report.push(format!(
-                "would send {} to {}{session} ({}):\n{}",
-                p.id, p.to, p.stage, p.text
-            ));
+            report.push(format!("would send to {}{session}:\n{}", p.to, p.text));
         }
         return Ok(report);
     }
@@ -220,25 +181,59 @@ pub fn tick(
         .collect();
     store.with(|ledger| {
         for (p, result) in planned.iter().zip(results) {
-            let Some(l) = ledger.get_mut(&p.id) else {
-                continue;
-            };
-            l.sending_since = None;
-            match result {
-                Ok(()) => {
-                    l.escalations.push(Escalation {
-                        stage: p.stage.clone(),
-                        episode: p.episode,
-                        at: now,
-                        to: p.to.clone(),
-                    });
-                    report.push(format!("sent {} to {} ({})", p.id, p.to, p.stage));
-                }
-                Err(e) => report.push(format!("{}: {e} (will retry)", p.id)),
-            }
+            record(ledger, p, result, now, &mut report);
         }
     })?;
     Ok(report)
+}
+
+fn record(
+    ledger: &mut Ledger,
+    p: &Planned,
+    result: Result<(), String>,
+    now: DateTime<Utc>,
+    report: &mut Vec<String>,
+) {
+    let ok = result.is_ok();
+    match &p.what {
+        What::Loops { items, batch } => {
+            for (id, stage, episode) in items {
+                let Some(l) = ledger.get_mut(id) else {
+                    continue;
+                };
+                l.sending_since = None;
+                if ok {
+                    l.escalations.push(Escalation {
+                        stage: stage.clone(),
+                        episode: *episode,
+                        at: now,
+                        to: p.to.clone(),
+                    });
+                }
+            }
+            if ok && *batch {
+                ledger.last_batch_at = Some(now);
+            }
+            let ids: Vec<&str> = items.iter().map(|(id, _, _)| id.as_str()).collect();
+            match result {
+                Ok(()) => report.push(format!("sent {} to {}", ids.join(", "), p.to)),
+                Err(e) => report.push(format!("{}: {e} (will retry)", ids.join(", "))),
+            }
+        }
+        What::Digest(readings) => {
+            ledger.digest_sending_since = None;
+            match result {
+                Ok(()) => {
+                    for (name, reading) in readings {
+                        ledger.digest_seen.insert(name.clone(), reading.clone());
+                    }
+                    ledger.digest_sent_at = Some(now);
+                    report.push(format!("sent digest wake to {}", p.to));
+                }
+                Err(e) => report.push(format!("digest: {e} (will retry)")),
+            }
+        }
+    }
 }
 
 fn close_moved_on(ledger: &mut Ledger, now: DateTime<Utc>) -> Vec<String> {
@@ -259,53 +254,122 @@ fn sent<'a>(l: &'a Loop, stage: &str) -> Option<&'a Escalation> {
         .find(|e| e.stage == stage && e.episode == l.created)
 }
 
-/// Decide what to send and claim each send with a lease, so a concurrent
-/// tick does not send it too. Returns the sends and the held lines.
+/// Decide what to send and claim each item with a lease, so a concurrent
+/// tick does not send it too. Owner nudges are grouped per agent session;
+/// main-agent escalations go as one urgent message and one batch.
 fn plan(ledger: &mut Ledger, config: &Config, now: DateTime<Utc>) -> (Vec<Planned>, Vec<String>) {
     let quiet = config.quiet_at(now);
-    let mut planned = Vec::new();
+    let batch_open = ledger
+        .last_batch_at
+        .is_none_or(|t| now - t >= Duration::minutes(config.batch_min));
+    let mut owners: BTreeMap<(String, Option<String>), Vec<usize>> = BTreeMap::new();
+    let mut urgent = Vec::new();
+    let mut batched = Vec::new();
     let mut out = Vec::new();
-    for l in ledger.loops.iter_mut() {
+    for (i, l) in ledger.loops.iter().enumerate() {
         if !is_due(l, config, now)
             || l.sending_since
                 .is_some_and(|s| now - s < Duration::minutes(LEASE_MIN))
         {
             continue;
         }
-        let agent_owned = l.owner != "jk" && !l.owner.starts_with("orca:");
-        let stage = if agent_owned && sent(l, "owner").is_none() {
-            "owner"
-        } else if sent(l, "jk").is_some()
-            || (agent_owned
+        let nudge = config.nudges(&l.owner) && !l.urgent && !l.waits_on_user();
+        if nudge && sent(l, "owner").is_none() {
+            let (agent, session) = match l.owner.split_once('#') {
+                Some((a, s)) => (a.to_string(), Some(s.to_string())),
+                None => (l.owner.clone(), None),
+            };
+            owners.entry((agent, session)).or_default().push(i);
+            continue;
+        }
+        if sent(l, "main").is_some()
+            || (nudge
                 && sent(l, "owner")
                     .is_some_and(|e| now - e.at < Duration::minutes(config.owner_grace_min)))
         {
             continue;
+        }
+        if config.main_agent.is_empty() {
+            out.push(format!("held {} (no main_agent configured)", l.id));
+        } else if l.urgent {
+            urgent.push(i);
         } else if quiet {
             out.push(format!("held {} (quiet hours)", l.id));
-            continue;
+        } else if !batch_open {
+            out.push(format!("held {} (next batch)", l.id));
         } else {
-            "jk"
-        };
-        let (to, session) = if stage == "owner" {
-            match l.owner.split_once('#') {
-                Some((a, s)) => (a.to_string(), Some(s.to_string())),
-                None => (l.owner.clone(), None),
-            }
-        } else {
-            ("chatgpt".to_string(), None)
-        };
-        l.sending_since = Some(now);
-        planned.push(Planned {
-            id: l.id.clone(),
-            stage: stage.into(),
-            episode: l.created,
-            to,
-            session,
-            text: message(l, stage, config.owner_grace_min, now),
-        });
+            batched.push(i);
+        }
+    }
+    let mut planned = Vec::new();
+    for ((agent, session), idx) in owners {
+        let head = format!(
+            "Attention: {} item(s) you own are past their time. Finish each and close_loop with evidence, \
+or update_loop with a new check_back_at. The user hears about them in {} min if they stay open.",
+            idx.len(),
+            config.owner_grace_min
+        );
+        planned.push(claim(
+            ledger, &idx, "owner", false, head, agent, session, now,
+        ));
+    }
+    let main = |n: usize, urgent: bool| {
+        format!(
+            "Attention{}: {n} item(s) need the user. Close each with close_loop when handled, or remove_loop if it is wrong.",
+            if urgent { " URGENT" } else { "" }
+        )
+    };
+    let to = config.main_agent.clone();
+    let session = config.main_agent_session.clone();
+    if !urgent.is_empty() {
+        let head = main(urgent.len(), true);
+        planned.push(claim(
+            ledger,
+            &urgent,
+            "main",
+            false,
+            head,
+            to.clone(),
+            session.clone(),
+            now,
+        ));
+    }
+    if !batched.is_empty() {
+        let head = main(batched.len(), false);
+        planned.push(claim(
+            ledger, &batched, "main", true, head, to, session, now,
+        ));
     }
     (planned, out)
+}
+
+/// Lease the items and build one message listing them.
+#[allow(clippy::too_many_arguments)]
+fn claim(
+    ledger: &mut Ledger,
+    idx: &[usize],
+    stage: &str,
+    batch: bool,
+    head: String,
+    to: String,
+    session: Option<String>,
+    now: DateTime<Utc>,
+) -> Planned {
+    let mut text = head;
+    let mut items = Vec::new();
+    for &i in idx {
+        text.push('\n');
+        text += &line(&ledger.loops[i], ledger, now);
+        let l = &mut ledger.loops[i];
+        l.sending_since = Some(now);
+        items.push((l.id.clone(), stage.to_string(), l.created));
+    }
+    Planned {
+        what: What::Loops { items, batch },
+        to,
+        session,
+        text,
+    }
 }
 
 fn age(d: Duration) -> String {
@@ -319,22 +383,33 @@ fn age(d: Duration) -> String {
     }
 }
 
-pub fn message(l: &Loop, stage: &str, grace_min: i64, now: DateTime<Utc>) -> String {
+/// One item's lines in a message.
+pub fn line(l: &Loop, ledger: &Ledger, now: DateTime<Utc>) -> String {
     let since = l.created.with_timezone(&Local).format("%Y-%m-%d %H:%M");
     let mut text = format!(
-        "Attention: {}\nWaiting since {since} ({}). Owner: {}. Source: {}.",
+        "- [{}] {} (priority {}; waiting since {since}, {}; owner {}; source {})",
+        l.id,
         l.title,
+        priority(l, ledger, now).0,
         age(now - l.created),
         l.owner,
         if l.source.is_empty() { "-" } else { &l.source },
     );
-    if !l.expected_state.is_empty() {
-        text += &format!("\nDone when: {}", l.expected_state);
+    if let Some(g) = l
+        .goal_id
+        .as_deref()
+        .and_then(|g| ledger.loops.iter().find(|x| x.id == g))
+    {
+        text += &format!("\n  Goal: {} [{}]", g.title, g.id);
+        if !g.progress.is_empty() {
+            text += &format!(" ({})", g.progress);
+        }
     }
-    if stage == "owner" {
-        text += &format!("\nLoop {} is yours and past its time. Finish it and close_loop with evidence, or update_loop with a new check_back_at. JK hears about it in {grace_min} min if it stays open.", l.id);
-    } else {
-        text += &format!("\nLoop {}. Close it with close_loop when handled.", l.id);
+    if !l.expected_state.is_empty() {
+        text += &format!("\n  Done when: {}", l.expected_state);
+    }
+    if let Some(d) = &l.reversible_default {
+        text += &format!("\n  If no answer: {d} (reversible; Attention does not act on it)");
     }
     text
 }
@@ -342,7 +417,9 @@ pub fn message(l: &Loop, stage: &str, grace_min: i64, now: DateTime<Utc>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::parse_quiet;
     use crate::ledger::tests::{t, temp_root};
+    use chrono::NaiveTime;
 
     fn store_with(loops: Vec<Loop>) -> Store {
         let s = Store::new(temp_root("engine"));
@@ -352,6 +429,13 @@ mod tests {
         })
         .unwrap();
         s
+    }
+
+    fn cfg() -> Config {
+        Config {
+            main_agent: "main".into(),
+            ..Config::default()
+        }
     }
 
     fn no_orca(args: &[&str]) -> Result<String, String> {
@@ -372,27 +456,23 @@ mod tests {
         sent
     }
 
-    #[test]
-    fn quiet_window_wraps_midnight() {
-        let (a, b) = parse_quiet("23:00-08:00").unwrap().unwrap();
-        let at = |s| NaiveTime::parse_from_str(s, "%H:%M").unwrap();
-        assert!(in_window(at("23:30"), a, b) && in_window(at("07:59"), a, b));
-        assert!(!in_window(at("08:00"), a, b) && !in_window(at("12:00"), a, b));
-        assert_eq!(parse_quiet("off").unwrap(), None);
-        assert!(parse_quiet("late").is_err());
+    fn item(id: &str, owner: &str, start: DateTime<Utc>) -> Loop {
+        let mut l = Loop::new(id.into(), "task", &format!("title {id}"), owner, start);
+        l.due = Some(start);
+        l
     }
 
     #[test]
     fn permission_prompt_escalates_once_after_15_min() {
         let start = t("2026-12-21T02:00:00Z");
-        let mut l = Loop::new("att-1".into(), "waiting-on", "proj #5: Bash", "jk", start);
+        let mut l = Loop::new("att-1".into(), "waiting-on", "proj #5: Bash", "user", start);
         l.rule = Some("permission_prompt".into());
         let s = store_with(vec![l]);
-        let c = Config::default();
+        let c = cfg();
         assert!(run(&s, &c, start + Duration::minutes(14)).is_empty());
         let sent = run(&s, &c, start + Duration::minutes(15));
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, "chatgpt");
+        assert_eq!(sent[0].0, "main");
         assert!(sent[0].2.contains("proj #5: Bash"));
         assert!(
             run(&s, &c, start + Duration::minutes(60)).is_empty(),
@@ -403,10 +483,13 @@ mod tests {
     #[test]
     fn new_episode_escalates_again() {
         let start = t("2026-12-21T02:00:00Z");
-        let mut l = Loop::new("att-1".into(), "waiting-on", "x", "jk", start);
+        let mut l = Loop::new("att-1".into(), "waiting-on", "x", "user", start);
         l.rule = Some("permission_prompt".into());
         let s = store_with(vec![l]);
-        let c = Config::default();
+        let c = Config {
+            batch_min: 0,
+            ..cfg()
+        };
         assert_eq!(run(&s, &c, start + Duration::minutes(20)).len(), 1);
         let again = start + Duration::minutes(30);
         s.with(|l| l.loops[0].created = again).unwrap();
@@ -415,61 +498,199 @@ mod tests {
     }
 
     #[test]
-    fn agent_owner_first_then_jk_after_grace() {
+    fn agent_owner_first_then_main_agent_after_grace() {
         let start = t("2026-12-21T02:00:00Z");
         let mut l = Loop::new(
             "att-1".into(),
             "commitment",
             "write spec",
-            "claude#5",
+            "builder#5",
             start,
         );
         l.due = Some(start + Duration::minutes(30));
         let s = store_with(vec![l]);
-        let c = Config::default();
+        let c = cfg();
         assert!(run(&s, &c, start + Duration::minutes(29)).is_empty());
         let first = run(&s, &c, start + Duration::minutes(30));
         assert_eq!(
             (first[0].0.as_str(), first[0].1.as_deref()),
-            ("claude", Some("5"))
+            ("builder", Some("5"))
         );
         assert!(run(&s, &c, start + Duration::minutes(89)).is_empty());
         let second = run(&s, &c, start + Duration::minutes(90));
-        assert_eq!(second[0].0, "chatgpt");
+        assert_eq!(second[0].0, "main");
         assert!(run(&s, &c, start + Duration::minutes(300)).is_empty());
     }
 
     #[test]
-    fn quiet_hours_hold_jk_but_not_owner() {
+    fn owner_outside_owner_agents_goes_straight_to_main() {
         let start = t("2026-12-21T02:00:00Z");
-        let mut jk = Loop::new("att-1".into(), "goal", "a", "jk", start);
-        jk.due = Some(start);
-        let mut agent = Loop::new("att-2".into(), "goal", "b", "codex", start);
-        agent.due = Some(start);
-        let s = store_with(vec![jk, agent]);
+        let s = store_with(vec![item("att-1", "stranger", start)]);
+        let c = Config {
+            owner_agents: vec!["builder".into()],
+            ..cfg()
+        };
+        assert_eq!(run(&s, &c, start)[0].0, "main");
+    }
+
+    #[test]
+    fn first_tick_batches_non_urgent_items_into_one_message() {
+        let start = t("2026-12-21T02:00:00Z");
+        let loops = (1..=5)
+            .map(|n| item(&format!("att-{n}"), "user", start))
+            .collect();
+        let s = store_with(loops);
+        let sent = run(&s, &cfg(), start + Duration::minutes(1));
+        assert_eq!(sent.len(), 1, "one message, not five");
+        assert!(sent[0].2.starts_with("Attention: 5 item(s)"));
+        for n in 1..=5 {
+            assert!(sent[0].2.contains(&format!("[att-{n}]")));
+        }
+        let ledger = s.read().unwrap();
+        assert!(ledger.loops.iter().all(|l| l.escalations.len() == 1));
+        assert_eq!(ledger.last_batch_at, Some(start + Duration::minutes(1)));
+    }
+
+    #[test]
+    fn batch_window_holds_later_items_but_urgent_goes_at_once() {
+        let start = t("2026-12-21T02:00:00Z");
+        let s = store_with(vec![item("att-1", "user", start)]);
+        let c = cfg();
+        assert_eq!(run(&s, &c, start).len(), 1);
+        s.with(|l| {
+            l.loops.push(item("att-2", "user", start));
+            let mut u = Loop::new("att-3".into(), "task", "fire", "builder", start);
+            u.urgent = true;
+            l.loops.push(u);
+        })
+        .unwrap();
+        let sent = run(&s, &c, start + Duration::minutes(10));
+        assert_eq!(sent.len(), 1, "only the urgent one, straight to main");
+        assert_eq!(sent[0].0, "main");
+        assert!(sent[0].2.starts_with("Attention URGENT: 1 item(s)"));
+        assert!(sent[0].2.contains("[att-3]") && !sent[0].2.contains("[att-2]"));
+        let later = run(&s, &c, start + Duration::minutes(30));
+        assert_eq!(later.len(), 1);
+        assert!(later[0].2.contains("[att-2]"));
+    }
+
+    #[test]
+    fn owner_nudges_group_per_agent_session() {
+        let start = t("2026-12-21T02:00:00Z");
+        let s = store_with(vec![
+            item("att-1", "builder#5", start),
+            item("att-2", "builder#5", start),
+            item("att-3", "builder#6", start),
+            item("att-4", "reviewer", start),
+        ]);
+        let mut sent = run(&s, &cfg(), start);
+        sent.sort();
+        let to: Vec<(&str, Option<&str>)> = sent
+            .iter()
+            .map(|(a, s, _)| (a.as_str(), s.as_deref()))
+            .collect();
+        assert_eq!(
+            to,
+            [
+                ("builder", Some("5")),
+                ("builder", Some("6")),
+                ("reviewer", None)
+            ]
+        );
+        assert!(sent[0].2.contains("[att-1]") && sent[0].2.contains("[att-2]"));
+    }
+
+    #[test]
+    fn quiet_hours_hold_main_but_not_owner_or_urgent() {
+        let start = t("2026-12-21T02:00:00Z");
+        let mut urgent = item("att-3", "user", start);
+        urgent.urgent = true;
+        let s = store_with(vec![
+            item("att-1", "user", start),
+            item("att-2", "builder", start),
+            urgent,
+        ]);
         let mut c = Config {
             quiet: parse_quiet("00:00-23:59").unwrap(),
-            ..Config::default()
+            ..cfg()
         };
         let now = start + Duration::minutes(1);
         let local = now.with_timezone(&Local).time();
         if local >= NaiveTime::from_hms_opt(23, 59, 0).unwrap() {
             return; // the window above misses the last minute of the day
         }
-        let sent = run(&s, &c, now);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, "codex");
+        let mut sent = run(&s, &c, now);
+        sent.sort();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, "builder");
+        assert!(sent[1].2.contains("URGENT") && sent[1].2.contains("[att-3]"));
         c.quiet = None;
-        assert_eq!(run(&s, &c, now)[0].0, "chatgpt");
+        let rest = run(&s, &c, now);
+        assert_eq!(rest.len(), 1);
+        assert!(rest[0].2.contains("[att-1]"));
+    }
+
+    #[test]
+    fn reversible_default_is_due_when_stale_and_shown() {
+        let start = t("2026-12-21T02:00:00Z");
+        let mut l = Loop::new(
+            "att-1".into(),
+            "decision-needed",
+            "pick a theme",
+            "user",
+            start,
+        );
+        l.reversible_default = Some("keep the current theme".into());
+        let c = cfg();
+        assert!(!is_due(&l, &c, start + Duration::hours(23)));
+        assert!(is_due(&l, &c, start + Duration::hours(24)));
+        let s = store_with(vec![l]);
+        let sent = run(&s, &c, start + Duration::hours(24));
+        assert!(sent[0].2.contains(
+            "If no answer: keep the current theme (reversible; Attention does not act on it)"
+        ));
+    }
+
+    #[test]
+    fn message_names_the_goal_and_priority() {
+        let start = t("2026-12-21T02:00:00Z");
+        let mut g = Loop::new("att-1".into(), "goal", "ship v1", "user", start);
+        g.progress = "3 of 5".into();
+        let mut l = item("att-2", "user", start);
+        l.goal_id = Some("att-1".into());
+        let s = store_with(vec![g, l]);
+        let sent = run(&s, &cfg(), start);
+        assert!(sent[0].2.contains("Goal: ship v1 [att-1] (3 of 5)"));
+        assert!(sent[0].2.contains("priority 120"), "{}", sent[0].2);
+    }
+
+    #[test]
+    fn no_main_agent_holds_and_sends_nothing() {
+        let start = t("2026-12-21T02:00:00Z");
+        let s = store_with(vec![item("att-1", "user", start)]);
+        let mut never = |_: &str, _: Option<&str>, _: &str| -> Result<(), String> {
+            panic!("nothing to send to")
+        };
+        let report = tick(
+            &s,
+            &Config::default(),
+            &mut no_orca,
+            &mut never,
+            start,
+            false,
+        )
+        .unwrap();
+        assert!(report.iter().any(|r| r.contains("no main_agent")));
+        assert_eq!(s.read().unwrap().loops[0].sending_since, None);
     }
 
     #[test]
     fn snooze_and_failed_send_retry() {
         let start = t("2026-12-21T02:00:00Z");
-        let mut l = Loop::new("att-1".into(), "decision-needed", "orca", "jk", start);
+        let mut l = Loop::new("att-1".into(), "decision-needed", "orca", "user", start);
         l.rule = Some("orca_needs_you".into());
         l.snoozed_until = Some(start + Duration::hours(10));
-        let c = Config::default();
+        let c = cfg();
         assert!(!is_due(&l, &c, start + Duration::hours(5)));
         assert!(is_due(&l, &c, start + Duration::hours(10)));
         l.snoozed_until = None;
@@ -485,16 +706,45 @@ mod tests {
         )
         .unwrap();
         assert!(report.iter().any(|r| r.contains("will retry")));
+        assert_eq!(
+            s.read().unwrap().last_batch_at,
+            None,
+            "a failed batch is not counted"
+        );
         assert_eq!(run(&s, &c, start + Duration::hours(5)).len(), 1);
+    }
+
+    #[test]
+    fn digest_wake_is_sent_once_and_retried_on_failure() {
+        let root = temp_root("digest-tick");
+        let marker = root.join("marker");
+        std::fs::write(&marker, "1").unwrap();
+        let s = store_with(vec![]);
+        let c = Config {
+            triggers: vec![crate::config::Trigger {
+                name: "nightly".into(),
+                file: Some(marker.to_string_lossy().into()),
+                ..Default::default()
+            }],
+            ..cfg()
+        };
+        let now = t("2026-12-21T02:00:00Z");
+        assert!(run(&s, &c, now).is_empty(), "first reading is a baseline");
+        s.with(|l| l.digest_seen.insert("nightly".into(), "0".into()))
+            .unwrap();
+        let mut fail = |_: &str, _: Option<&str>, _: &str| Err("down".to_string());
+        tick(&s, &c, &mut no_orca, &mut fail, now, false).unwrap();
+        let sent = run(&s, &c, now);
+        assert_eq!(sent.len(), 1, "retried after the failure");
+        assert!(sent[0].2.starts_with("Attention digest"));
+        assert!(run(&s, &c, now + Duration::hours(5)).is_empty(), "deduped");
     }
 
     #[test]
     fn lock_is_released_while_sending() {
         let start = t("2026-12-21T02:00:00Z");
-        let mut a = Loop::new("att-1".into(), "goal", "a", "jk", start);
-        a.due = Some(start);
-        let s = store_with(vec![a]);
-        let c = Config::default();
+        let s = store_with(vec![item("att-1", "user", start)]);
+        let c = cfg();
         let now = start + Duration::minutes(1);
         let mut slow = |_: &str, _: Option<&str>, _: &str| {
             // Another writer (a hook) gets the lock at once and its write survives.
@@ -502,7 +752,7 @@ mod tests {
             s.with(|l| {
                 let id = l.new_id();
                 l.loops
-                    .push(Loop::new(id, "goal", "from a hook", "jk", now));
+                    .push(Loop::new(id, "goal", "from a hook", "user", now));
             })
             .unwrap();
             assert!(began.elapsed() < StdDuration::from_secs(1), "lock was held");
@@ -525,9 +775,8 @@ mod tests {
     #[test]
     fn dry_run_changes_nothing() {
         let start = t("2026-12-21T02:00:00Z");
-        let mut a = Loop::new("att-1".into(), "goal", "due", "jk", start);
-        a.due = Some(start);
-        let mut b = Loop::new("att-2".into(), "waiting-on", "moved", "jk", start);
+        let a = item("att-1", "user", start);
+        let mut b = Loop::new("att-2".into(), "waiting-on", "moved", "user", start);
         let root = temp_root("dry");
         let transcript = root.join("t.jsonl");
         std::fs::write(
@@ -547,7 +796,7 @@ mod tests {
         let mut never = |_: &str, _: Option<&str>, _: &str| -> Result<(), String> {
             panic!("a dry run sends nothing")
         };
-        let c = Config::default();
+        let c = cfg();
         let report = tick(
             &s,
             &c,
@@ -563,9 +812,53 @@ mod tests {
             "{report:?}"
         );
         assert!(
-            report.iter().any(|r| r.starts_with("would send att-1")),
+            report
+                .iter()
+                .any(|r| r.starts_with("would send to main") && r.contains("[att-1]")),
             "{report:?}"
         );
         assert_eq!(std::fs::read(s.root().join("loops.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn tick_reports_the_missing_config_upgrade_path() {
+        let start = t("2026-12-21T02:00:00Z");
+        let mut legacy = Loop::new("att-1".into(), "waiting-on", "x", "owner", start);
+        legacy.rule = Some("permission_prompt".into());
+        let s = store_with(vec![legacy]);
+        let mut never = |_: &str, _: Option<&str>, _: &str| -> Result<(), String> {
+            panic!("nothing is configured to receive it")
+        };
+        let report = tick(
+            &s,
+            &Config::default(),
+            &mut no_orca,
+            &mut never,
+            start + Duration::hours(1),
+            false,
+        )
+        .unwrap();
+        assert!(
+            report.iter().any(|r| r.contains("no config.json")),
+            "{report:?}"
+        );
+        assert!(
+            report.iter().any(|r| r.contains("owned by \"owner\"")),
+            "{report:?}"
+        );
+        // Even with user left at its default, a legacy sensor loop goes to the
+        // main agent, never to an "agent" named after the old user.
+        let sent = run(&s, &cfg(), start + Duration::hours(1));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "main");
+    }
+
+    #[test]
+    fn wake_sender_without_a_channel_fails_loudly() {
+        let c = cfg();
+        let mut send = wake_sender(&c);
+        assert!(send("main", None, "x")
+            .unwrap_err()
+            .contains("no wake_channel"));
     }
 }

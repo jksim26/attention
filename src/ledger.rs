@@ -1,6 +1,7 @@
 //! The open-loops ledger: one JSON file, written under a lock file so hooks,
 //! the sensor and the MCP server can all write it without a daemon.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -9,12 +10,19 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-pub const KINDS: [&str; 4] = ["commitment", "decision-needed", "waiting-on", "goal"];
+pub const KINDS: [&str; 5] = [
+    "goal",
+    "task",
+    "commitment",
+    "decision-needed",
+    "waiting-on",
+];
+pub const ORIGINS: [&str; 3] = ["stated_by_user", "inferred_by_agent", "sensor"];
 const STALE_LOCK: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Escalation {
-    /// `owner` or `jk`.
+    /// `owner` (stage 1, the owning agent) or `main` (stage 2, the main agent).
     pub stage: String,
     /// The loop episode (its `created`) this send belongs to.
     pub episode: DateTime<Utc>,
@@ -30,7 +38,36 @@ pub struct Loop {
     pub owner: String,
     #[serde(default)]
     pub source: String,
+    /// Start of the current escalation episode; sensors reset it.
     pub created: DateTime<Utc>,
+    /// When the item was first made; never reset. Old records get `created`.
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+    /// `stated_by_user`, `inferred_by_agent` or `sensor`.
+    #[serde(default = "inferred")]
+    pub origin: String,
+    /// The goal this item serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    /// Money, legal or safety at stake.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub risk: bool,
+    /// Escalate at once: no threshold, batching or quiet hours.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub urgent: bool,
+    /// Goals: what measures progress, the latest reading, and when.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub progress_metric: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub progress: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_at: Option<DateTime<Utc>>,
+    /// What will be assumed if nobody answers (reversible items only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversible_default: Option<String>,
+    /// Struck out by the user with `remove_loop`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub struck: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -69,6 +106,16 @@ impl Loop {
             owner: owner.into(),
             source: String::new(),
             created: now,
+            created_at: Some(now),
+            origin: inferred(),
+            goal_id: None,
+            risk: false,
+            urgent: false,
+            progress_metric: String::new(),
+            progress: String::new(),
+            progress_at: None,
+            reversible_default: None,
+            struck: false,
             due: None,
             expected_state: String::new(),
             last_activity: now,
@@ -84,6 +131,18 @@ impl Loop {
         }
     }
 
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.created_at.unwrap_or(self.created)
+    }
+
+    /// Sensor loops that always wait on the user, whatever `owner` says.
+    pub fn waits_on_user(&self) -> bool {
+        matches!(
+            self.rule.as_deref(),
+            Some("permission_prompt" | "idle_prompt" | "orca_needs_you")
+        )
+    }
+
     pub fn is_open(&self) -> bool {
         self.status != "closed"
     }
@@ -95,12 +154,34 @@ impl Loop {
     }
 }
 
+fn inferred() -> String {
+    "inferred_by_agent".into()
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Ledger {
     #[serde(default)]
     pub next: u64,
     #[serde(default)]
     pub loops: Vec<Loop>,
+    /// The report cursor: `new_since_last_report` shows items made after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_at: Option<DateTime<Utc>>,
+    /// When the last batched (non-urgent) message went to the main agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_batch_at: Option<DateTime<Utc>>,
+    /// Digest trigger name -> last reading acted on (or the first reading).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub digest_seen: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_sent_at: Option<DateTime<Utc>>,
+    /// A digest wake claimed and not yet recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_sending_since: Option<DateTime<Utc>>,
 }
 
 impl Ledger {
@@ -140,7 +221,20 @@ impl Store {
 
     pub fn read(&self) -> Result<Ledger, String> {
         match fs::read_to_string(self.file()) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| format!("loops.json: {e}")),
+            Ok(text) => {
+                let mut ledger: Ledger =
+                    serde_json::from_str(&text).map_err(|e| format!("loops.json: {e}"))?;
+                for l in &mut ledger.loops {
+                    l.created_at.get_or_insert(l.created);
+                    // Phase 1 named stage 2 after the user; it is the main agent's now.
+                    for e in &mut l.escalations {
+                        if e.stage != "owner" {
+                            e.stage = "main".into();
+                        }
+                    }
+                }
+                Ok(ledger)
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Ledger::default()),
             Err(e) => Err(format!("loops.json: {e}")),
         }
@@ -179,10 +273,12 @@ fn replace(temp: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
-struct Lock(PathBuf);
+/// A lock file: made with create-new, removed on drop, taken over when
+/// older than 30 s (only in-memory work ever holds it).
+pub struct Lock(PathBuf);
 
 impl Lock {
-    fn take(path: PathBuf) -> Result<Lock, String> {
+    pub fn take(path: PathBuf) -> Result<Lock, String> {
         let started = SystemTime::now();
         loop {
             match fs::OpenOptions::new()
@@ -263,7 +359,7 @@ pub mod tests {
         store
             .with(|l| {
                 let id = l.new_id();
-                l.loops.push(Loop::new(id, "goal", "a", "jk", now));
+                l.loops.push(Loop::new(id, "goal", "a", "user", now));
             })
             .unwrap();
         let id = store.with(|l| l.new_id()).unwrap();
@@ -282,7 +378,7 @@ pub mod tests {
                 .with(|l| {
                     let id = l.new_id();
                     l.loops
-                        .push(Loop::new(id, "goal", &format!("n{i}"), "jk", now));
+                        .push(Loop::new(id, "goal", &format!("n{i}"), "user", now));
                 })
                 .unwrap();
             // A reader holding the file open must not block the next write.
@@ -292,6 +388,23 @@ pub mod tests {
         assert_eq!(ledger.loops.len(), 50);
         assert_eq!(ledger.loops[49].title, "n49");
         assert!(!store.root().join("loops.json.tmp").exists());
+    }
+
+    #[test]
+    fn phase_1_records_load_with_defaults() {
+        let store = Store::new(temp_root("old"));
+        fs::write(
+            store.root().join("loops.json"),
+            r#"{"next":1,"loops":[{"id":"att-1","kind":"goal","title":"a","owner":"x",
+            "created":"2026-12-01T00:00:00Z","last_activity":"2026-12-01T00:00:00Z","status":"open",
+            "escalations":[{"stage":"owner-name","episode":"2026-12-01T00:00:00Z","at":"2026-12-01T01:00:00Z","to":"y"}]}]}"#,
+        )
+        .unwrap();
+        let l = &store.read().unwrap().loops[0];
+        assert_eq!(l.created_at, Some(t("2026-12-01T00:00:00Z")));
+        assert_eq!(l.origin, "inferred_by_agent");
+        assert!(!l.risk && !l.urgent && !l.struck && l.goal_id.is_none());
+        assert_eq!(l.escalations[0].stage, "main");
     }
 
     #[test]

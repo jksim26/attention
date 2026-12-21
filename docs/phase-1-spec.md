@@ -1,13 +1,18 @@
 # Attention, Phase 1 spec
 
-Goal (JK, 2026-12-21): "it would be great if dot can remind me when a task in
-local pc, no matter its orca, or claude session went stale or need decision on
-me".
+Goal (2026-12-21): the user's main agent reminds them when a task on their
+machine, whether an Orca bot item or a Claude Code session, went stale or
+needs their decision.
 
-Attention is one Rust binary on SiM, separate from lucid-dream. lucid-dream
-stays the memory and the message carrier; Attention only keeps a ledger of
-open loops, watches for stale ones in plain code, and hands each escalation to
-lucid-dream `send`. No LLM runs anywhere in Attention.
+Attention is one Rust binary, separate from the memory store. A messaging
+tool (lucid-dream in the first deployment) stays the memory and the message
+carrier; Attention only keeps a ledger of open loops, watches for stale ones
+in plain code, and hands each escalation to that tool's `send`. No LLM runs
+anywhere in Attention.
+
+Phase 2 ([phase-2-spec.md](phase-2-spec.md)) replaced every name below
+(the user's owner name, the main agent, the send command, the reply marker)
+with runtime config roles; this file keeps the Phase 1 design.
 
 ## 1. Open-loops ledger
 
@@ -26,7 +31,7 @@ gets old enough to be taken as stale.
 | `id` | `att-<n>`, never reused |
 | `kind` | `commitment`, `decision-needed`, `waiting-on`, `goal` |
 | `title` | one line |
-| `owner` | `jk`, a lucid-dream agent (`claude`, `codex`, `grok`, `duet`), an agent session (`claude#5`), or `orca:<bot>` |
+| `owner` | the user, an agent (`builder`), an agent session (`builder#5`), or `orca:<bot>` |
 | `source` | where it came from: `claude:<session id>`, `orca:<bot>#<n>`, a URL, free text |
 | `created` | RFC 3339 UTC |
 | `due` | optional deadline |
@@ -51,21 +56,18 @@ Internal fields, kept in the same record: `rule` (which timer applies),
 
 `due` and `check_back_at` accept RFC 3339 or a relative `+30m`, `+2h`, `+1d`.
 
-### Server and the Dot
+### Server and the main agent
 
-- `attention mcp`: MCP over stdio, for Claude Code and Codex on SiM.
+- `attention mcp`: MCP over stdio, for local agents.
 - `attention serve --bind 127.0.0.1:7890`: MCP over HTTP at `/mcp`
   (JSON-RPC, one response per request), bearer token from `ATTENTION_TOKEN`;
   it also runs `tick` every 60 s. Loopback only in Phase 1.
-- Reaching the Dot later reuses lucid-dream's OAuth door, not new auth code:
-  lucid-dream 0.26 serves `/oauth/mcp` on the ChatGPT door with its own
-  authorization server (one-time code from `pair chatgpt --oauth`, PKCE S256,
-  opaque access token, rotating refresh token, only hashes stored in
-  `.lucid/oauth.json`), behind a Tailscale Funnel. Phase 2 copies that module
-  shape into Attention (`oauth.rs`, `--chatgpt-oauth https://<host>/oauth/mcp`,
-  its own `oauth.json` under the Attention root, its own Funnel port). No
-  secret is shared or copied between the two. Until then the Dot does not
-  need to call Attention: Attention pushes to it through lucid-dream.
+- Reaching a main agent that signs in only with OAuth comes in Phase 2,
+  following the shape of the messaging tool's own OAuth door (one-time code,
+  PKCE S256, opaque access token, rotating refresh token, only hashes
+  stored) with its own state under the Attention root. No secret is shared
+  or copied between the two. Until then the main agent does not need to call
+  Attention: Attention pushes to it through the messaging tool.
 
 ## 2. Sensors
 
@@ -86,23 +88,23 @@ The hook reads Claude Code's JSON on stdin (`session_id`, `cwd`,
 prints nothing.
 
 - `permission_prompt`: open or refresh `claude:perm:<session>`, kind
-  `waiting-on`, owner `jk`, rule `permission_prompt`.
+  `waiting-on`, owner the user, rule `permission_prompt`.
 - `idle_prompt`: Claude Code sends this about 60 s after every finished turn,
   so it is filtered. It counts only when the last assistant message in the
-  transcript asks JK something: it has an `ON YOU:` line (JK's reply
-  convention) or its last line ends in `?`. Then open or refresh
+  transcript asks the user something: it has a line with the user's reply
+  marker (Phase 2: `ask_prefixes`) or its last line ends in `?`. Then open or refresh
   `claude:idle:<session>`, kind `decision-needed`, rule `idle_prompt`.
   Anything else is ignored.
 - `Stop`: close the session's `perm` loop (evidence "turn ended"), then
-  re-read the transcript tail. If the turn's last message still asks JK,
+  re-read the transcript tail. If the turn's last message still asks the user,
   open or refresh the `idle` loop (a different question restarts the
-  episode); if not, close it (evidence "turn ended with nothing for JK").
+  episode); if not, close it (evidence "turn ended with nothing for the user").
 
 Title: `<project> #<n>: <what it waits for>`. Project is the last folder of
 `cwd`. `#<n>` is the lucid-dream session number, read (read-only) from
 `<LUCID_ROOT>/.lucid/presence/claude/id-<session id>.json`; without it the
 first 8 characters of the session id are used. "What it waits for" is the
-notification `message` for permission prompts and the `ON YOU:` line (or the
+notification `message` for permission prompts and the marked line (or the
 last question) for idle ones.
 
 A session can move on without a hook firing (permission granted, long turn).
@@ -120,10 +122,10 @@ Plain code, each tick:
 2. For each bot: `orca bot item list --bot "<name>" --status needs-you,waiting --limit 100 --json`
    (`--everyone` only returns the caller's own items, so bots are walked one by one).
 3. Each item becomes loop `orca:<bot>#<number>`:
-   - `needs_you`: kind `decision-needed`, owner `jk`, rule `orca_needs_you`,
+   - `needs_you`: kind `decision-needed`, owner the user, rule `orca_needs_you`,
      title `<bot> #<n>: <question.gist or question.text or title>`.
    - `waiting`: kind `waiting-on`, owner `orca:<bot>`. `wait.at` is when
-     the wait started (it equals `lastActivityAt` on SiM, checked
+     the wait started (it equals `lastActivityAt` in practice, checked
      2026-12-21), so it becomes the loop's `created` (waiting since). The
      wake time is `links[].wakesAt` on an `automation` link with `active`
      not false (earliest one if several): with a wake, `check_back_at` =
@@ -131,7 +133,7 @@ Plain code, each tick:
      chance to check first; with no wake, rule `orca_waiting` applies.
    - `last_activity` = `lastActivityAt` (else `updatedAt`); `created` = that
      time on first sight (for `waiting`, `wait.at` when given), and is reset when the status or question changes
-     (a new episode). Timestamps are epoch milliseconds on SiM; RFC 3339 is
+     (a new episode). Timestamps are epoch milliseconds in practice; RFC 3339 is
      also accepted.
    - `snoozedUntil` in the future: the loop is not escalated before then.
 4. An Orca loop no longer in the result is closed with evidence "Orca item
@@ -156,12 +158,12 @@ A snoozed Orca loop is never due before `snoozedUntil`.
 
 ## 4. Escalation
 
-- Stage 1, owner: a due loop whose owner is an agent (not `jk`, not
+- Stage 1, owner: a due loop whose owner is an agent (not the user, not
   `orca:`) gets one silent message to that agent via
   `lucid-dream call send '{"to":"<agent>","session":"<n>","text":...}'`.
-- Stage 2, JK: a loop owned by `jk` when it is due, or an agent-owned loop
+- Stage 2, main agent: a loop owned by the user when it is due, or an agent-owned loop
   still open 1 h (`ATTENTION_OWNER_GRACE_MIN`) after stage 1, gets one
-  message to `chatgpt` (the Dot; `message.new` is the event it answers).
+  message to the main agent (`message.new` is the event it answers).
   Orca-owned `waiting` loops skip stage 1: lucid-dream cannot reach an Orca
   bot.
 - On the first tick, any Orca item already past its threshold escalates at
@@ -171,7 +173,7 @@ A snoozed Orca loop is never due before `snoozedUntil`.
   twice in one episode, so one stale item is one message.
 - Quiet hours: default 23:00 to 08:00 local (`ATTENTION_QUIET=23:00-08:00`,
   `off` to disable). Stage 2 waits until quiet hours end; stage 1 is silent
-  to JK and still goes out.
+  to the user and still goes out.
 - Sending in three steps: under the lock, plan the sends and claim each
   with a `sending_since` lease (another tick skips a loop leased in the last
   5 min); release the lock and run each send with a 30 s timeout (killed
@@ -182,14 +184,14 @@ A snoozed Orca loop is never due before `snoozedUntil`.
   second message).
 - The send command is `ATTENTION_LUCID` (default `lucid-dream`) plus
   `call send <json>`; it inherits `LUCID_URL` and `LUCID_TOKEN`, so messages
-  arrive through the running server and wake the Dot. Never Slack.
+  arrive through the running server and wake the main agent.
 
-Message to the Dot, one loop per message (an owner message adds "Finish it
+Message to the main agent, one loop per message (Phase 2 batches them) (an owner message adds "Finish it
 and close_loop with evidence, or update_loop with a new check_back_at"):
 
 ```
 Attention: <title>
-Waiting since <created, SGT> (<age>). Owner: <owner>. Source: <source>.
+Waiting since <created, local time> (<age>). Owner: <owner>. Source: <source>.
 Done when: <expected_state>
 Loop <id>. Close it with close_loop when handled.
 ```
@@ -208,7 +210,7 @@ attention call <tool> '<json>'     one MCP tool from a shell
 
 ## 6. Out of Phase 1
 
-OAuth door for the Dot, a session-number lookup that does not depend on
+OAuth door for the main agent, a session-number lookup that does not depend on
 lucid-dream's presence file layout, a UserPromptSubmit or PostToolUse hook
-for faster "JK answered" detection, Orca result pagination beyond 100 items
+for faster "the user answered" detection, Orca result pagination beyond 100 items
 per bot, and installing `serve` as a Windows scheduled task.

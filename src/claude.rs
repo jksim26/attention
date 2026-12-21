@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{json, Value};
 
-use crate::engine::Config;
+use crate::config::Config;
 use crate::ledger::{Ledger, Loop, Store};
 
 const TAIL: u64 = 512 * 1024;
@@ -56,17 +56,21 @@ pub fn last_assistant_text(path: &str) -> String {
     String::new()
 }
 
-/// What the message asks JK for, if anything: its `ON YOU:` lines, or a
-/// last line ending in a question mark.
-pub fn asks_jk(text: &str) -> Option<String> {
-    let on_you: Vec<&str> = text
+/// What the message asks the user for, if anything: its lines starting with
+/// one of `prefixes` (configured `ask_prefixes`), or a last line ending in a
+/// question mark.
+pub fn asks_user(text: &str, prefixes: &[String]) -> Option<String> {
+    let marked: Vec<&str> = text
         .lines()
-        .filter_map(|l| l.trim().strip_prefix("ON YOU:"))
+        .filter_map(|l| {
+            let l = l.trim();
+            prefixes.iter().find_map(|p| l.strip_prefix(p.as_str()))
+        })
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let found = if !on_you.is_empty() {
-        on_you.join("; ")
+    let found = if !marked.is_empty() {
+        marked.join("; ")
     } else {
         let last = text.lines().map(str::trim).rfind(|l| !l.is_empty())?;
         last.ends_with('?').then(|| last.to_string())?
@@ -126,13 +130,15 @@ fn upsert(
     key: &str,
     (kind, rule, title): (&str, &str, String),
     input: &Value,
+    owner: &str,
     new_episode: bool,
     now: DateTime<Utc>,
 ) -> String {
     if ledger.by_key(key).is_none() {
         let id = ledger.new_id();
-        let mut l = Loop::new(id, kind, "", "jk", now);
+        let mut l = Loop::new(id, kind, "", owner, now);
         l.key = Some(key.into());
+        l.origin = "sensor".into();
         ledger.loops.push(l);
     } else if new_episode {
         ledger.by_key(key).unwrap().created = now;
@@ -173,18 +179,35 @@ pub fn on_notification(
             };
             store.with(|l| {
                 let what = ("waiting-on", "permission_prompt", format!("{who}: {what}"));
-                upsert(l, &format!("claude:perm:{sid}"), what, input, true, now)
+                upsert(
+                    l,
+                    &format!("claude:perm:{sid}"),
+                    what,
+                    input,
+                    &config.user,
+                    true,
+                    now,
+                )
             })?;
         }
         "idle_prompt" => {
-            // Sent after every finished turn: only a turn that asks JK counts.
+            // Sent after every finished turn: only a turn that asks the user counts.
             let transcript = input["transcript_path"].as_str().unwrap_or("");
-            let Some(ask) = asks_jk(&last_assistant_text(transcript)) else {
+            let Some(ask) = asks_user(&last_assistant_text(transcript), &config.ask_prefixes)
+            else {
                 return Ok(());
             };
             store.with(|l| {
                 let what = ("decision-needed", "idle_prompt", format!("{who}: {ask}"));
-                upsert(l, &format!("claude:idle:{sid}"), what, input, false, now)
+                upsert(
+                    l,
+                    &format!("claude:idle:{sid}"),
+                    what,
+                    input,
+                    &config.user,
+                    false,
+                    now,
+                )
             })?;
         }
         _ => {}
@@ -193,7 +216,7 @@ pub fn on_notification(
 }
 
 /// `attention hook stop`: the turn ended, so a permission prompt is over.
-/// The turn's last message decides the idle loop: still asking JK keeps it
+/// The turn's last message decides the idle loop: still asking the user keeps it
 /// (a different question starts a new episode), anything else closes it.
 pub fn on_stop(
     store: &Store,
@@ -206,7 +229,7 @@ pub fn on_stop(
         return Ok(());
     }
     let transcript = input["transcript_path"].as_str().unwrap_or("");
-    let ask = asks_jk(&last_assistant_text(transcript));
+    let ask = asks_user(&last_assistant_text(transcript), &config.ask_prefixes);
     store.with(|ledger| {
         if let Some(l) = ledger.by_key(&format!("claude:perm:{sid}")) {
             l.close("turn ended", now);
@@ -217,11 +240,11 @@ pub fn on_stop(
                 let title = format!("{who}: {ask}");
                 let changed = ledger.by_key(&key).is_some_and(|l| l.title != title);
                 let what = ("decision-needed", "idle_prompt", title);
-                upsert(ledger, &key, what, input, changed, now);
+                upsert(ledger, &key, what, input, &config.user, changed, now);
             }
             None => {
                 if let Some(l) = ledger.by_key(&key) {
-                    l.close("turn ended with nothing for JK", now);
+                    l.close("turn ended with nothing for the user", now);
                 }
             }
         }
@@ -354,15 +377,31 @@ mod tests {
             "message": { "content": [{ "type": "text", "text": text }] } })
     }
 
+    fn ask_config() -> Config {
+        Config {
+            ask_prefixes: vec!["ASK:".into()],
+            ..Config::default()
+        }
+    }
+
     #[test]
-    fn asks_jk_filters_ordinary_turns() {
-        assert_eq!(asks_jk("Done. Tests pass."), None);
-        assert_eq!(asks_jk("Merge it?\n"), Some("Merge it?".into()));
+    fn asks_user_filters_ordinary_turns() {
+        let p = ask_config().ask_prefixes;
+        assert_eq!(asks_user("Done. Tests pass.", &p), None);
+        assert_eq!(asks_user("Merge it?\n", &p), Some("Merge it?".into()));
         assert_eq!(
-            asks_jk("PR open.\nON YOU: approve merge\nON YOU: pick a broker\nKNOW: x"),
-            Some("approve merge; pick a broker".into())
+            asks_user(
+                "PR open.\nASK: approve merge\nASK: pick a vendor\nNOTE: x",
+                &p
+            ),
+            Some("approve merge; pick a vendor".into())
         );
-        assert_eq!(asks_jk("Is it? Yes. All done."), None);
+        assert_eq!(asks_user("Is it? Yes. All done.", &p), None);
+        assert_eq!(
+            asks_user("PR open.\nASK: approve merge", &[]),
+            None,
+            "no prefixes configured"
+        );
     }
 
     #[test]
@@ -380,7 +419,7 @@ mod tests {
         .unwrap();
         config.lucid_root = Some(lucid);
         let now = t("2026-12-21T02:00:00Z");
-        let input = json!({ "session_id": "abcdef12-3456-7890-abcd-ef12345678901", "cwd": "X:\\Claude\\trading",
+        let input = json!({ "session_id": "abcdef12-3456-7890-abcd-ef12345678901", "cwd": "D:\\work\\proj",
             "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash" });
         on_notification(&store, &config, &input, now).unwrap();
         on_notification(&store, &config, &input, now + Duration::minutes(3)).unwrap();
@@ -388,7 +427,7 @@ mod tests {
         assert_eq!(l.len(), 1, "one loop per session");
         assert_eq!(
             l[0].title,
-            "trading #5: Claude needs your permission to use Bash"
+            "proj #5: Claude needs your permission to use Bash"
         );
         assert_eq!(
             l[0].created,
@@ -403,14 +442,14 @@ mod tests {
     }
 
     #[test]
-    fn idle_prompt_only_when_jk_is_asked() {
+    fn idle_prompt_only_when_the_user_is_asked() {
         let root = temp_root("idle");
         let store = Store::new(root.clone());
-        let config = Config::default();
+        let config = ask_config();
         let now = t("2026-12-21T02:00:00Z");
         let plain = transcript(&root, &[said("All tests pass.", "2026-12-21T01:59:00Z")]);
         let input = |path: &str| {
-            json!({ "session_id": "s1234567", "cwd": "/home/jk/attention",
+            json!({ "session_id": "s1234567", "cwd": "/home/someone/attention",
             "notification_type": "idle_prompt", "transcript_path": path,
             "message": "Claude is waiting for your input" })
         };
@@ -419,10 +458,7 @@ mod tests {
 
         let asking = transcript(
             &root,
-            &[said(
-                "PR up.\nON YOU: approve merge",
-                "2026-12-21T01:59:00Z",
-            )],
+            &[said("PR up.\nASK: approve merge", "2026-12-21T01:59:00Z")],
         );
         on_notification(&store, &config, &input(&asking), now).unwrap();
         let l = &store.read().unwrap().loops[0];
@@ -432,7 +468,7 @@ mod tests {
         let replied = transcript(
             &root,
             &[
-                said("PR up.\nON YOU: approve merge", "2026-12-21T01:59:00Z"),
+                said("PR up.\nASK: approve merge", "2026-12-21T01:59:00Z"),
                 json!({ "type": "user", "timestamp": "2026-12-21T02:30:00Z", "message": { "content": "yes" } }),
             ],
         );
@@ -442,7 +478,7 @@ mod tests {
     #[test]
     fn install_is_idempotent_and_keeps_other_hooks() {
         let mut s = json!({ "model": "sonnet", "hooks": {
-            "Stop": [{ "hooks": [{ "type": "command", "command": "X:/tools/lucid-dream.exe hook stop" }] }],
+            "Stop": [{ "hooks": [{ "type": "command", "command": "C:/tools/other-tool.exe hook stop" }] }],
             "Notification": [{ "matcher": "", "hooks": [{ "type": "command", "command": "beep" }] }] } });
         let first = install(&mut s, "C:/bin/attention.exe");
         assert_eq!(first.len(), 3);
@@ -451,7 +487,7 @@ mod tests {
         assert_eq!(s["hooks"]["Notification"].as_array().unwrap().len(), 3);
         assert_eq!(
             s["hooks"]["Stop"][0]["hooks"][0]["command"],
-            "X:/tools/lucid-dream.exe hook stop"
+            "C:/tools/other-tool.exe hook stop"
         );
         assert_eq!(s.as_object().unwrap().keys().next().unwrap(), "model");
         let moved = install(&mut s, "D:/new/attention.exe");
@@ -481,16 +517,13 @@ mod tests {
     fn stop_keeps_a_loop_that_still_asks_and_closes_one_that_does_not() {
         let root = temp_root("stop");
         let store = Store::new(root.clone());
-        let config = Config::default();
+        let config = ask_config();
         let now = t("2026-12-21T02:00:00Z");
         let input = |path: &str| {
             json!({ "session_id": "s7654321", "cwd": "/w/attention",
             "notification_type": "idle_prompt", "transcript_path": path })
         };
-        let asking = transcript(
-            &root,
-            &[said("ON YOU: approve merge", "2026-12-21T01:59:00Z")],
-        );
+        let asking = transcript(&root, &[said("ASK: approve merge", "2026-12-21T01:59:00Z")]);
         on_notification(&store, &config, &input(&asking), now).unwrap();
         let first = store.read().unwrap().loops[0].clone();
 
@@ -502,10 +535,10 @@ mod tests {
         assert_eq!(kept.last_activity, now + Duration::minutes(5));
 
         // Stop on a turn that asks something new: kept, new episode.
-        let other = transcript(&root, &[said("Which broker?", "2026-12-21T02:09:00Z")]);
+        let other = transcript(&root, &[said("Which vendor?", "2026-12-21T02:09:00Z")]);
         on_stop(&store, &config, &input(&other), now + Duration::minutes(10)).unwrap();
         let l = store.read().unwrap().loops[0].clone();
-        assert!(l.is_open() && l.title.ends_with("Which broker?"));
+        assert!(l.is_open() && l.title.ends_with("Which vendor?"));
         assert_eq!(l.created, now + Duration::minutes(10));
 
         // Stop on a turn with no question: closed.
@@ -514,7 +547,7 @@ mod tests {
         let l = store.read().unwrap().loops[0].clone();
         assert_eq!(
             l.close_evidence.as_deref(),
-            Some("turn ended with nothing for JK")
+            Some("turn ended with nothing for the user")
         );
         assert_eq!(store.read().unwrap().loops.len(), 1);
     }
