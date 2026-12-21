@@ -88,9 +88,10 @@ prints nothing.
   convention) or its last line ends in `?`. Then open or refresh
   `claude:idle:<session>`, kind `decision-needed`, rule `idle_prompt`.
   Anything else is ignored.
-- `Stop`: close the session's `perm` loop (evidence "turn ended"). Re-check
-  the last assistant message: still asking JK, refresh the `idle` loop's
-  title; not asking, close it (evidence "turn ended with nothing for JK").
+- `Stop`: close the session's `perm` and `idle` loops (evidence "turn
+  ended"). A turn that ends with a new question opens a fresh `idle` loop
+  at the `idle_prompt` that follows about 60 s later, so every question is
+  its own episode.
 
 Title: `<project> #<n>: <what it waits for>`. Project is the last folder of
 `cwd`. `#<n>` is the lucid-dream session number, read (read-only) from
@@ -113,9 +114,14 @@ Plain code, each tick:
 3. Each item becomes loop `orca:<bot>#<number>`:
    - `needs_you`: kind `decision-needed`, owner `jk`, rule `orca_needs_you`,
      title `<bot> #<n>: <question.gist or question.text or title>`.
-   - `waiting`: kind `waiting-on`, owner `orca:<bot>`, `check_back_at` =
-     `wait.at` when given.
-   - `last_activity` = `lastActivityAt` (else `updatedAt`).
+   - `waiting`: kind `waiting-on`, owner `orca:<bot>`, rule `orca_waiting`.
+     `wait.at` is when the wait was set (it equals `lastActivityAt` on SiM,
+     checked 2026-12-21), not a resume time, so it is not used as a
+     check-back.
+   - `last_activity` = `lastActivityAt` (else `updatedAt`); `created` = that
+     time on first sight, and is reset when the status or question changes
+     (a new episode). Timestamps are epoch milliseconds on SiM; RFC 3339 is
+     also accepted.
    - `snoozedUntil` in the future: the loop is not escalated before then.
 4. An Orca loop no longer in the result is closed with evidence "Orca item
    left needs-you/waiting". If `orca` fails, nothing is closed that tick.
@@ -130,6 +136,7 @@ A loop is **due** when:
 | `permission_prompt` | since `created` | 15 min | `ATTENTION_PERMISSION_MIN` |
 | `idle_prompt` | since `created` | 2 h | `ATTENTION_IDLE_MIN` |
 | `orca_needs_you` | since `last_activity` | 4 h | `ATTENTION_ORCA_MIN` |
+| `orca_waiting` | since `last_activity` | 24 h | `ATTENTION_ORCA_WAIT_MIN` |
 | any loop | `due` or `check_back_at` is past | | |
 
 A snoozed Orca loop is never due before `snoozedUntil`.
@@ -144,6 +151,8 @@ A snoozed Orca loop is never due before `snoozedUntil`.
   message to `chatgpt` (the Dot; `message.new` is the event it answers).
   Orca-owned `waiting` loops skip stage 1: lucid-dream cannot reach an Orca
   bot.
+- On the first tick, any Orca item already past its threshold escalates at
+  once (one message each).
 - Dedupe: each send is recorded on the loop as `(stage, episode)`, where the
   episode is the loop's `created`/refresh time. The same stage is never sent
   twice in one episode, so one stale item is one message.
@@ -155,7 +164,8 @@ A snoozed Orca loop is never due before `snoozedUntil`.
   `call send <json>`; it inherits `LUCID_URL` and `LUCID_TOKEN`, so messages
   arrive through the running server and wake the Dot. Never Slack.
 
-Message to the Dot, one loop per message:
+Message to the Dot, one loop per message (an owner message adds "Finish it
+and close_loop with evidence, or update_loop with a new check_back_at"):
 
 ```
 Attention: <title>
