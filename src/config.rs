@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Local, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::expect::{self, Expectation};
 use crate::ledger::Ledger;
 
 /// One digest trigger: exactly one of `file`, `dir`, `command`.
@@ -49,6 +50,10 @@ pub struct Config {
     /// Public HTTPS address of `/oauth/mcp`; `None` keeps the door shut.
     pub oauth_resource: Option<String>,
     pub oauth_redirect_prefixes: Vec<String>,
+    /// Local time of the daily morning-report wake; `None` is off.
+    pub morning_report_at: Option<NaiveTime>,
+    /// Plain-code expectation checks (`expect.rs`).
+    pub expectations: Vec<Expectation>,
     pub orca: String,
     /// lucid-dream's store, read only, for Claude session numbers.
     pub lucid_root: Option<PathBuf>,
@@ -81,6 +86,8 @@ impl Default for Config {
                 "https://chatgpt.com/connector_platform_oauth_redirect".into(),
                 "https://chatgpt.com/connector/oauth/".into(),
             ],
+            morning_report_at: None,
+            expectations: Vec::new(),
             orca: "orca".into(),
             lucid_root: None,
             from_file: false,
@@ -132,6 +139,9 @@ struct File {
     digest: DigestFile,
     #[serde(default)]
     oauth: OAuthFile,
+    morning_report_at: Option<String>,
+    #[serde(default)]
+    expectations: Vec<Expectation>,
 }
 
 impl Config {
@@ -166,6 +176,11 @@ impl Config {
                 return Err(format!("digest trigger {}: empty command", tr.name));
             }
         }
+        expect::validate(&f.expectations)?;
+        let morning_report_at = match f.morning_report_at.as_deref() {
+            Some(t) => parse_hhmm(t)?,
+            None => None,
+        };
         let c = Config {
             user: f.user.filter(|u| !u.trim().is_empty()).unwrap_or(d.user),
             main_agent: f.main_agent.unwrap_or(d.main_agent),
@@ -192,6 +207,8 @@ impl Config {
                 .oauth
                 .redirect_prefixes
                 .unwrap_or(d.oauth_redirect_prefixes),
+            morning_report_at,
+            expectations: f.expectations,
             orca: d.orca,
             lucid_root: None,
             from_file: false,
@@ -292,6 +309,8 @@ set \"user\": \"{name}\" in config.json or they are treated as agent-owned.",
             },
             "digest": { "triggers": self.triggers, "min_interval_min": self.digest_min_interval_min },
             "oauth": { "resource": self.oauth_resource, "redirect_prefixes": self.oauth_redirect_prefixes },
+            "morning_report_at": self.morning_report_at.map(|t| t.format("%H:%M").to_string()),
+            "expectations": self.expectations,
         }))
         .unwrap_or_default()
     }
@@ -305,6 +324,16 @@ pub fn parse_quiet(text: &str) -> Result<Option<(NaiveTime, NaiveTime)>, String>
     let (a, b) = text.trim().split_once('-').ok_or_else(bad)?;
     let p = |s: &str| NaiveTime::parse_from_str(s.trim(), "%H:%M").map_err(|_| bad());
     Ok(Some((p(a)?, p(b)?)))
+}
+
+/// `HH:MM`, or `off`; `None` is off.
+pub fn parse_hhmm(text: &str) -> Result<Option<NaiveTime>, String> {
+    if text.trim() == "off" {
+        return Ok(None);
+    }
+    NaiveTime::parse_from_str(text.trim(), "%H:%M")
+        .map(Some)
+        .map_err(|_| format!("morning_report_at must be HH:MM or off, not {text}"))
 }
 
 /// Whether `t` is in [start, end), wrapping past midnight.
@@ -415,6 +444,26 @@ mod tests {
         ledger.loops[0].rule = None;
         ledger.loops[0].owner = "builder".into();
         assert!(c.upgrade_warnings(&ledger).is_empty());
+    }
+
+    #[test]
+    fn morning_report_at_is_hhmm_off_or_null() {
+        assert_eq!(Config::from_json("{}").unwrap().morning_report_at, None);
+        let c = Config::from_json(r#"{"morning_report_at":"07:30"}"#).unwrap();
+        assert_eq!(c.morning_report_at, NaiveTime::from_hms_opt(7, 30, 0));
+        assert!(c.describe().contains("\"morning_report_at\": \"07:30\""));
+        for off in [
+            r#"{"morning_report_at":null}"#,
+            r#"{"morning_report_at":"off"}"#,
+        ] {
+            assert_eq!(Config::from_json(off).unwrap().morning_report_at, None);
+        }
+        for bad in [
+            r#"{"morning_report_at":"7am"}"#,
+            r#"{"morning_report_at":"25:00"}"#,
+        ] {
+            assert!(Config::from_json(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

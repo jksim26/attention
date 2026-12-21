@@ -5,13 +5,15 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{DateTime, Duration, Local, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use serde_json::json;
 
 use crate::claude;
 use crate::config::Config;
 use crate::digest;
+use crate::expect;
 use crate::ledger::{Escalation, Ledger, Loop, Store};
+use crate::morning;
 use crate::orca;
 use crate::priority::priority;
 
@@ -53,13 +55,10 @@ pub fn run_command(argv: &[String], timeout: StdDuration) -> Result<String, Stri
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{program}: {e}"))?;
-    // Drain stdout on a thread so a chatty command cannot fill the pipe and hang.
-    let mut stdout = child.stdout.take().expect("piped");
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
-    });
+    // Drain stdout and stderr on threads so a chatty command cannot fill
+    // either pipe and block until a false timeout.
+    let reader = drain(child.stdout.take().expect("piped"));
+    let err_reader = drain(child.stderr.take().expect("piped"));
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -76,11 +75,24 @@ pub fn run_command(argv: &[String], timeout: StdDuration) -> Result<String, Stri
     if status.success() {
         return Ok(String::from_utf8_lossy(&out).into_owned());
     }
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
-    }
-    Err(format!("{program} failed: {}", err.trim()))
+    let err = err_reader.join().unwrap_or_default();
+    // Only the tail goes in the message: it ends up in loop titles and reports.
+    let tail = &err[err.len().saturating_sub(STDERR_TAIL)..];
+    Err(format!(
+        "{program} failed: {}",
+        String::from_utf8_lossy(tail).trim()
+    ))
+}
+
+/// How much of a failed command's stderr is kept for its error message.
+const STDERR_TAIL: usize = 2048;
+
+fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = pipe.read_to_end(&mut out);
+        out
+    })
 }
 
 /// Sends through the configured wake channel: `<argv...> <json>`.
@@ -124,6 +136,8 @@ pub enum What {
     },
     /// A digest wake: the trigger readings it acts on.
     Digest(Vec<(String, String)>),
+    /// The morning-report wake for this local day.
+    Morning(NaiveDate),
 }
 
 /// One message the engine decided to send.
@@ -135,9 +149,10 @@ pub struct Planned {
     pub text: String,
 }
 
-/// One pass: Orca sensor, Claude sessions that moved on, digest, escalation.
+/// One pass: Orca sensor, expectation checks, Claude sessions that moved on,
+/// digest, morning report, escalation.
 ///
-/// The ledger lock is held only to fold in sensor results and claim sends,
+/// Sensors, triggers and checks run before the lock is taken. The ledger lock is held only to fold in sensor results and claim sends,
 /// and again to record them; the wake channel runs with the lock released. A
 /// dry run reads the ledger, plans in memory and writes nothing.
 pub fn tick(
@@ -150,6 +165,7 @@ pub fn tick(
 ) -> Result<Vec<String>, String> {
     let found = orca::poll(orca_run);
     let (readings, digest_report) = digest::read_all(config);
+    let checks = expect::run_due(config, &store.read()?, now);
     let prepare = |ledger: &mut Ledger| {
         let mut report = config.upgrade_warnings(ledger);
         report.extend(digest_report.iter().cloned());
@@ -157,10 +173,14 @@ pub fn tick(
             Ok(p) => report.extend(orca::apply(ledger, p, config, now)),
             Err(e) => report.push(format!("orca: {e} (nothing closed)")),
         }
+        report.extend(expect::apply(ledger, config, &checks, now));
         report.extend(close_moved_on(ledger, now));
         let (mut planned, held) = plan(ledger, config, now);
         report.extend(held);
         let (wake, notes) = digest::plan(ledger, config, &readings, LEASE_MIN, now);
+        report.extend(notes);
+        planned.extend(wake);
+        let (wake, notes) = morning::plan(ledger, config, LEASE_MIN, now, morning::local(now));
         report.extend(notes);
         planned.extend(wake);
         (planned, report)
@@ -231,6 +251,16 @@ fn record(
                     report.push(format!("sent digest wake to {}", p.to));
                 }
                 Err(e) => report.push(format!("digest: {e} (will retry)")),
+            }
+        }
+        What::Morning(day) => {
+            ledger.morning_sending_since = None;
+            match result {
+                Ok(()) => {
+                    ledger.last_morning_report_date = Some(*day);
+                    report.push(format!("sent morning report wake to {}", p.to));
+                }
+                Err(e) => report.push(format!("morning report: {e} (will retry)")),
             }
         }
     }
@@ -851,6 +881,189 @@ mod tests {
         let sent = run(&s, &cfg(), start + Duration::hours(1));
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "main");
+    }
+
+    fn local(s: &str) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+        Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn morning_report_is_sent_once_per_local_day_and_survives_restarts() {
+        let s = store_with(vec![]);
+        let c = Config {
+            morning_report_at: crate::config::parse_hhmm("07:30").unwrap(),
+            ..cfg()
+        };
+        assert!(run(&s, &c, local("2026-12-21 07:00")).is_empty());
+        // A failed send is retried on the next tick, not lost for the day.
+        let mut fail = |_: &str, _: Option<&str>, _: &str| Err("down".to_string());
+        let report = tick(
+            &s,
+            &c,
+            &mut no_orca,
+            &mut fail,
+            local("2026-12-21 07:30"),
+            false,
+        )
+        .unwrap();
+        assert!(report
+            .iter()
+            .any(|r| r.contains("morning report") && r.contains("will retry")));
+        let sent = run(&s, &c, local("2026-12-21 07:31"));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "main");
+        assert!(sent[0]
+            .2
+            .starts_with("Attention morning report (2026-12-21)"));
+        // Later ticks the same day, and a fresh process reading the same root,
+        // send nothing more.
+        assert!(run(&s, &c, local("2026-12-21 09:00")).is_empty());
+        let restarted = Store::new(s.root().to_path_buf());
+        assert!(run(&restarted, &c, local("2026-12-21 23:59")).is_empty());
+        assert_eq!(
+            restarted
+                .read()
+                .unwrap()
+                .last_morning_report_date
+                .map(|d| d.to_string()),
+            Some("2026-12-21".into())
+        );
+        assert_eq!(run(&restarted, &c, local("2026-12-22 07:30")).len(), 1);
+    }
+
+    #[test]
+    fn failing_expectation_nudges_its_owner_first_then_main_and_closes_itself() {
+        let root = temp_root("expect-tick");
+        let flag = root.join("healthy");
+        let s = store_with(vec![]);
+        let c = Config {
+            expectations: vec![crate::expect::Expectation {
+                id: "healthy-flag".into(),
+                title: "Health flag present".into(),
+                owner: "builder".into(),
+                check: crate::expect::Check::FileExists {
+                    path: flag.to_string_lossy().into(),
+                },
+                grace_min: 5,
+                check_every_min: 0,
+                urgent: false,
+            }],
+            quiet: None,
+            ..cfg()
+        };
+        let t0 = t("2026-12-21T02:00:00Z");
+        assert!(run(&s, &c, t0).is_empty(), "in grace");
+        let first = run(&s, &c, t0 + Duration::minutes(5));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "builder", "the owner hears first");
+        assert!(first[0].2.contains("Health flag present"));
+        assert!(
+            run(&s, &c, t0 + Duration::minutes(64)).is_empty(),
+            "owner grace"
+        );
+        let second = run(&s, &c, t0 + Duration::minutes(65));
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, "main", "then the main agent");
+        assert!(
+            run(&s, &c, t0 + Duration::minutes(200)).is_empty(),
+            "once per episode"
+        );
+        std::fs::write(&flag, "").unwrap();
+        assert!(run(&s, &c, t0 + Duration::minutes(201)).is_empty());
+        let ledger = s.read().unwrap();
+        assert_eq!(ledger.loops.len(), 1);
+        assert!(!ledger.loops[0].is_open());
+        assert_eq!(
+            ledger.loops[0].close_evidence.as_deref(),
+            Some("expectation passed again")
+        );
+    }
+
+    #[test]
+    fn user_owned_or_urgent_expectation_goes_straight_to_main() {
+        let missing = temp_root("expect-urgent").join("absent");
+        let rule = |id: &str, owner: &str, urgent: bool| crate::expect::Expectation {
+            id: id.into(),
+            title: format!("rule {id}"),
+            owner: owner.into(),
+            check: crate::expect::Check::FileExists {
+                path: missing.to_string_lossy().into(),
+            },
+            grace_min: 0,
+            check_every_min: 0,
+            urgent,
+        };
+        let s = store_with(vec![]);
+        let c = Config {
+            expectations: vec![rule("mine", "user", false), rule("fire", "builder", true)],
+            quiet: None,
+            ..cfg()
+        };
+        let mut sent = run(&s, &c, t("2026-12-21T02:00:00Z"));
+        sent.sort();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().all(|m| m.0 == "main"));
+        assert!(sent
+            .iter()
+            .any(|m| m.2.contains("URGENT") && m.2.contains("rule fire")));
+    }
+
+    #[test]
+    fn a_command_flooding_stderr_does_not_hang_until_the_timeout() {
+        // ~1 MB to stderr, far past any OS pipe buffer (64 KB on Linux and
+        // macOS, 4 KB-64 KB on Windows), then a failing exit.
+        let argv: Vec<String> = if cfg!(windows) {
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.Write('e' * 1048576); exit 3",
+            ]
+            .map(String::from)
+            .to_vec()
+        } else {
+            [
+                "sh",
+                "-c",
+                "head -c 1048576 /dev/zero | tr '\\0' e >&2; exit 3",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        let started = Instant::now();
+        let err = run_command(&argv, StdDuration::from_secs(20)).unwrap_err();
+        assert!(!err.contains("timed out"), "{}", &err[..err.len().min(200)]);
+        assert!(err.contains("eeee") && err.len() < STDERR_TAIL + 200);
+        assert!(started.elapsed() < StdDuration::from_secs(20));
+        // And stdout plus stderr together, succeeding.
+        let both: Vec<String> = if cfg!(windows) {
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.Write('e' * 1048576); [Console]::Out.Write('ok')",
+            ]
+            .map(String::from)
+            .to_vec()
+        } else {
+            [
+                "sh",
+                "-c",
+                "head -c 1048576 /dev/zero | tr '\\0' e >&2; printf ok",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        assert_eq!(
+            run_command(&both, StdDuration::from_secs(20)).unwrap(),
+            "ok"
+        );
     }
 
     #[test]

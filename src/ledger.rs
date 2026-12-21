@@ -7,8 +7,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::expect;
 
 pub const KINDS: [&str; 5] = [
     "goal",
@@ -182,6 +184,15 @@ pub struct Ledger {
     /// A digest wake claimed and not yet recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest_sending_since: Option<DateTime<Utc>>,
+    /// The local day the morning-report wake was last sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_morning_report_date: Option<NaiveDate>,
+    /// A morning-report wake claimed and not yet recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morning_sending_since: Option<DateTime<Utc>>,
+    /// Expectation id -> when it was last checked and since when it fails.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expectations: BTreeMap<String, expect::State>,
 }
 
 impl Ledger {
