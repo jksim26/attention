@@ -30,8 +30,15 @@ new_since_last_report returned.
 ```
 
 - Once per local calendar day. The date is recorded in `loops.json`
-  (`last_morning_report_date`) only after the send succeeds, so a restart
-  never sends it twice and a failed send retries on the next tick.
+  (`last_morning_report_date`) only after the send succeeds, so an ordinary
+  restart does not send it again and a failed send retries on the next
+  tick.
+- At least once, not exactly once: if the process dies after the wake
+  channel accepted the message but before the date is written, the lease
+  (below) expires and the next tick sends that day's wake again, 5 min or
+  more later. The main agent should treat a second wake for the same date
+  as a repeat; `new_since_last_report` makes the brief itself idempotent
+  once `mark_reported` has run.
 - The send is leased (`morning_sending_since`, 5 min) like an escalation,
   so two concurrent ticks cannot both send it.
 - "At or after": if Attention was not running at 07:30, the wake goes on
@@ -99,8 +106,9 @@ Validation at load (any failure is a config error, so `tick`, `serve` and
 `attention config` refuse it): unknown keys anywhere in a rule or its
 check, an unknown `type`, a missing field, an empty or spaced or duplicate
 `id`, an empty `title` or `owner`, an empty `path`, `pattern` or `argv`,
-`max_age_min` ≤ 0, `timeout_sec` 0, negative `grace_min` or
-`check_every_min`.
+and any number out of range: `grace_min` and `check_every_min` must be 0
+to 527040 (one year), `max_age_min` 1 to 527040, `timeout_sec` 1 to 3600.
+The bounds keep the minute arithmetic far from overflow.
 
 ### Lifecycle (plain code)
 

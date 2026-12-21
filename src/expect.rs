@@ -15,6 +15,11 @@ use crate::engine::run_command;
 use crate::ledger::{Ledger, Loop};
 
 const DEFAULT_TIMEOUT_SEC: u64 = 30;
+/// Upper bound for every minutes field: one year. Keeps minute arithmetic
+/// far from overflow in `chrono::Duration` and `u64` seconds.
+pub const MAX_MIN: i64 = 366 * 24 * 60;
+/// Upper bound for a command check's `timeout_sec`: one hour.
+pub const MAX_TIMEOUT_SEC: u64 = 3600;
 /// The loop `rule` that marks an expectation loop.
 pub const RULE: &str = "expectation";
 
@@ -83,8 +88,8 @@ pub fn validate(rules: &[Expectation]) -> Result<(), String> {
         if r.title.trim().is_empty() || r.owner.trim().is_empty() {
             return bad("needs a title and an owner");
         }
-        if r.grace_min < 0 || r.check_every_min < 0 {
-            return bad("grace_min and check_every_min must be 0 or more");
+        if !(0..=MAX_MIN).contains(&r.grace_min) || !(0..=MAX_MIN).contains(&r.check_every_min) {
+            return bad("grace_min and check_every_min must be 0 to 527040 (one year)");
         }
         match &r.check {
             Check::FileExists { path } | Check::FileMaxAgeMin { path, .. }
@@ -92,8 +97,8 @@ pub fn validate(rules: &[Expectation]) -> Result<(), String> {
             {
                 return bad("empty path")
             }
-            Check::FileMaxAgeMin { max_age_min, .. } if *max_age_min <= 0 => {
-                return bad("max_age_min must be more than 0")
+            Check::FileMaxAgeMin { max_age_min, .. } if !(1..=MAX_MIN).contains(max_age_min) => {
+                return bad("max_age_min must be 1 to 527040 (one year)")
             }
             Check::FileContains { path, pattern }
                 if path.trim().is_empty() || pattern.is_empty() =>
@@ -104,8 +109,8 @@ pub fn validate(rules: &[Expectation]) -> Result<(), String> {
                 if argv.is_empty() || argv[0].trim().is_empty() {
                     return bad("empty argv");
                 }
-                if *timeout_sec == Some(0) {
-                    return bad("timeout_sec must be more than 0");
+                if timeout_sec.is_some_and(|t| !(1..=MAX_TIMEOUT_SEC).contains(&t)) {
+                    return bad("timeout_sec must be 1 to 3600");
                 }
             }
             _ => {}
@@ -126,7 +131,8 @@ pub fn check(c: &Check, now: SystemTime) -> Result<(), String> {
                 .and_then(|m| m.modified())
                 .map_err(|e| format!("{path}: {e}"))?;
             let age = now.duration_since(modified).unwrap_or_default();
-            let limit = StdDuration::from_secs(*max_age_min as u64 * 60);
+            // Validated to 1..=MAX_MIN; saturate anyway rather than wrap.
+            let limit = StdDuration::from_secs((*max_age_min).max(0) as u64).saturating_mul(60);
             match age <= limit {
                 true => Ok(()),
                 false => Err(format!(
@@ -395,6 +401,41 @@ mod tests {
             let text = format!(r#"{{"expectations":[{b}]}}"#);
             assert!(Config::from_json(&text).is_err(), "accepted: {b}");
         }
+        // Extreme values are refused cleanly instead of overflowing later.
+        let big = [
+            r#"{"id":"a","title":"A","owner":"o","grace_min":9223372036854775807,"check":{"type":"file_exists","path":"/x"}}"#,
+            r#"{"id":"a","title":"A","owner":"o","check_every_min":527041,"check":{"type":"file_exists","path":"/x"}}"#,
+            r#"{"id":"a","title":"A","owner":"o","check":{"type":"file_max_age_min","path":"/x","max_age_min":9223372036854775807}}"#,
+            r#"{"id":"a","title":"A","owner":"o","check":{"type":"file_max_age_min","path":"/x","max_age_min":527041}}"#,
+            r#"{"id":"a","title":"A","owner":"o","check":{"type":"command","argv":["x"],"timeout_sec":18446744073709551615}}"#,
+            r#"{"id":"a","title":"A","owner":"o","check":{"type":"command","argv":["x"],"timeout_sec":3601}}"#,
+        ];
+        for b in big {
+            let text = format!(r#"{{"expectations":[{b}]}}"#);
+            let e = Config::from_json(&text).unwrap_err();
+            assert!(e.contains("must be"), "{b}: {e}");
+        }
+        let edge = format!(
+            r#"{{"expectations":[{{"id":"a","title":"A","owner":"o","grace_min":{m},"check_every_min":{m},
+            "check":{{"type":"file_max_age_min","path":"/x","max_age_min":{m}}}}},
+            {{"id":"b","title":"B","owner":"o","check":{{"type":"command","argv":["x"],"timeout_sec":3600}}}}]}}"#,
+            m = MAX_MIN
+        );
+        let c = Config::from_json(&edge).unwrap();
+        // The largest accepted values do their arithmetic without panicking.
+        let t0 = t("2026-12-21T02:00:00Z");
+        let mut ledger = Ledger::default();
+        apply(&mut ledger, &c, &[fail("a")], t0);
+        assert!(due(&c, &ledger, t0).iter().all(|r| r.id != "a"));
+        assert!(ledger.loops.is_empty(), "a year of grace");
+        let root = temp_root("expect-edge");
+        let f = root.join("f");
+        fs::write(&f, "").unwrap();
+        let far = Check::FileMaxAgeMin {
+            path: f.to_string_lossy().into(),
+            max_age_min: MAX_MIN,
+        };
+        assert!(check(&far, SystemTime::now()).is_ok());
         let dup = r#"{"expectations":[
             {"id":"a","title":"A","owner":"o","check":{"type":"file_exists","path":"/x"}},
             {"id":"a","title":"B","owner":"o","check":{"type":"file_exists","path":"/y"}}]}"#;

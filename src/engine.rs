@@ -55,13 +55,10 @@ pub fn run_command(argv: &[String], timeout: StdDuration) -> Result<String, Stri
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{program}: {e}"))?;
-    // Drain stdout on a thread so a chatty command cannot fill the pipe and hang.
-    let mut stdout = child.stdout.take().expect("piped");
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
-    });
+    // Drain stdout and stderr on threads so a chatty command cannot fill
+    // either pipe and block until a false timeout.
+    let reader = drain(child.stdout.take().expect("piped"));
+    let err_reader = drain(child.stderr.take().expect("piped"));
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -78,11 +75,24 @@ pub fn run_command(argv: &[String], timeout: StdDuration) -> Result<String, Stri
     if status.success() {
         return Ok(String::from_utf8_lossy(&out).into_owned());
     }
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
-    }
-    Err(format!("{program} failed: {}", err.trim()))
+    let err = err_reader.join().unwrap_or_default();
+    // Only the tail goes in the message: it ends up in loop titles and reports.
+    let tail = &err[err.len().saturating_sub(STDERR_TAIL)..];
+    Err(format!(
+        "{program} failed: {}",
+        String::from_utf8_lossy(tail).trim()
+    ))
+}
+
+/// How much of a failed command's stderr is kept for its error message.
+const STDERR_TAIL: usize = 2048;
+
+fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = pipe.read_to_end(&mut out);
+        out
+    })
 }
 
 /// Sends through the configured wake channel: `<argv...> <json>`.
@@ -1002,6 +1012,58 @@ mod tests {
         assert!(sent
             .iter()
             .any(|m| m.2.contains("URGENT") && m.2.contains("rule fire")));
+    }
+
+    #[test]
+    fn a_command_flooding_stderr_does_not_hang_until_the_timeout() {
+        // ~1 MB to stderr, far past any OS pipe buffer (64 KB on Linux and
+        // macOS, 4 KB-64 KB on Windows), then a failing exit.
+        let argv: Vec<String> = if cfg!(windows) {
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.Write('e' * 1048576); exit 3",
+            ]
+            .map(String::from)
+            .to_vec()
+        } else {
+            [
+                "sh",
+                "-c",
+                "head -c 1048576 /dev/zero | tr '\\0' e >&2; exit 3",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        let started = Instant::now();
+        let err = run_command(&argv, StdDuration::from_secs(20)).unwrap_err();
+        assert!(!err.contains("timed out"), "{}", &err[..err.len().min(200)]);
+        assert!(err.contains("eeee") && err.len() < STDERR_TAIL + 200);
+        assert!(started.elapsed() < StdDuration::from_secs(20));
+        // And stdout plus stderr together, succeeding.
+        let both: Vec<String> = if cfg!(windows) {
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.Write('e' * 1048576); [Console]::Out.Write('ok')",
+            ]
+            .map(String::from)
+            .to_vec()
+        } else {
+            [
+                "sh",
+                "-c",
+                "head -c 1048576 /dev/zero | tr '\\0' e >&2; printf ok",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        assert_eq!(
+            run_command(&both, StdDuration::from_secs(20)).unwrap(),
+            "ok"
+        );
     }
 
     #[test]

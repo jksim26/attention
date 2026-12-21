@@ -207,7 +207,9 @@ With `"morning_report_at": "07:30"` (local time; `"off"` or leave it out to
 disable), Attention wakes `main_agent` once a day at or after that time and
 asks it to call `new_since_last_report`, brief you on new goals and tasks
 and the top-priority open items, then `mark_reported`. The day it was sent
-is stored in `loops.json`, so restarts never send it twice.
+is stored in `loops.json` after the send succeeds, so a restart does not
+send it again. One edge case: a crash between a successful send and that
+write can repeat the wake once, 5 or more minutes later.
 
 ### 8. Expectations
 
