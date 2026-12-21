@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::Value;
 
-use crate::engine::{quiet_command, Config};
+use crate::config::Config;
+use crate::engine::quiet_command;
 use crate::ledger::{Ledger, Loop};
 
 /// Runs `orca <args>` and returns stdout.
@@ -149,9 +150,10 @@ pub fn poll(run: &mut Runner) -> Result<Poll, String> {
 }
 
 /// Fold one poll into the ledger; returns what changed. A waiting item whose
-/// bot will wake itself is due `grace_min` after that wake; one with no wake
-/// falls to the `orca_waiting` rule.
-pub fn apply(ledger: &mut Ledger, poll: &Poll, grace_min: i64, now: DateTime<Utc>) -> Vec<String> {
+/// bot will wake itself is due `owner_grace_min` after that wake; one with no
+/// wake falls to the `orca_waiting` rule.
+pub fn apply(ledger: &mut Ledger, poll: &Poll, config: &Config, now: DateTime<Utc>) -> Vec<String> {
+    let grace_min = config.owner_grace_min;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for it in &poll.items {
@@ -164,7 +166,11 @@ pub fn apply(ledger: &mut Ledger, poll: &Poll, grace_min: i64, now: DateTime<Utc
         };
         let title = format!("{} #{}: {}", it.bot, it.number, what);
         let (kind, owner, rule) = if it.needs_you {
-            ("decision-needed", "jk".to_string(), Some("orca_needs_you"))
+            (
+                "decision-needed",
+                config.user.clone(),
+                Some("orca_needs_you"),
+            )
         } else if it.wakes_at.is_some() {
             ("waiting-on", format!("orca:{}", it.bot), None)
         } else {
@@ -181,6 +187,7 @@ pub fn apply(ledger: &mut Ledger, poll: &Poll, grace_min: i64, now: DateTime<Utc
             let start = since.or(it.last_activity).unwrap_or(now);
             let mut l = Loop::new(id, kind, &title, &owner, start);
             l.key = Some(key.clone());
+            l.origin = "sensor".into();
             out.push(format!("opened {} ({key})", l.id));
             ledger.loops.push(l);
         }
@@ -223,11 +230,15 @@ mod tests {
     use super::*;
     use crate::ledger::tests::t;
 
+    fn c() -> Config {
+        Config::default()
+    }
+
     const BOTS: &str = r#"{"ok":true,"result":{"bots":[
-        {"name":"Messenger","paused":false},{"name":"Trading PM","paused":false},{"name":"Old","paused":true}]}}"#;
+        {"name":"Alpha","paused":false},{"name":"Beta","paused":false},{"name":"Old","paused":true}]}}"#;
     const MESSENGER: &str = r#"{"ok":true,"result":{"items":[
-        {"number":7,"status":"needs_you","title":"Pick broker","doneMeans":"JK picks one",
-         "question":{"text":"IBKR or Tiger?","gist":"Broker choice","decisions":[]},
+        {"number":7,"status":"needs_you","title":"Pick a vendor","doneMeans":"the user picks one",
+         "question":{"text":"Vendor A or B?","gist":"Vendor choice","decisions":[]},
          "lastActivityAt":"2026-12-21T01:00:00Z","updatedAt":"2026-12-21T01:00:00Z","snoozedUntil":null},
         {"number":8,"status":"waiting","title":"CI run","wait":{"text":"CI","at":1797000000000},
          "lastActivityAt":1796990000000}]}}"#;
@@ -244,9 +255,9 @@ mod tests {
     ) -> impl for<'a, 'b> FnMut(&'a [&'b str]) -> Result<String, String> {
         move |args| match (args[1], bot(args)) {
             ("list", _) => Ok(BOTS.into()),
-            (_, "Messenger") => Ok(items.into()),
-            (_, "Trading PM") if fail_pm => Err("boom".into()),
-            (_, "Trading PM") => Ok(r#"{"ok":true,"result":{"items":[]}}"#.into()),
+            (_, "Alpha") => Ok(items.into()),
+            (_, "Beta") if fail_pm => Err("boom".into()),
+            (_, "Beta") => Ok(r#"{"ok":true,"result":{"items":[]}}"#.into()),
             other => panic!("unexpected orca call {other:?}"),
         }
     }
@@ -257,7 +268,7 @@ mod tests {
         assert_eq!(p.bots.len(), 2);
         assert_eq!(p.items.len(), 2);
         let a = &p.items[0];
-        assert!(a.needs_you && a.question == "Broker choice");
+        assert!(a.needs_you && a.question == "Vendor choice");
         assert_eq!(a.last_activity, Some(t("2026-12-21T01:00:00Z")));
         assert_eq!(p.items[1].last_activity.unwrap().timestamp(), 1_796_990_000);
     }
@@ -267,33 +278,33 @@ mod tests {
         let now = t("2026-12-21T02:00:00Z");
         let mut ledger = Ledger::default();
         let p = poll(&mut runner(MESSENGER, false)).unwrap();
-        apply(&mut ledger, &p, 60, now);
+        apply(&mut ledger, &p, &c(), now);
         assert_eq!(ledger.loops.len(), 2);
         let l = &ledger.loops[0];
         assert_eq!(
             (l.owner.as_str(), l.rule.as_deref()),
-            ("jk", Some("orca_needs_you"))
+            ("user", Some("orca_needs_you"))
         );
-        assert_eq!(l.title, "Messenger #7: Broker choice");
-        assert_eq!(ledger.loops[1].owner, "orca:Messenger");
+        assert_eq!(l.title, "Alpha #7: Vendor choice");
+        assert_eq!(ledger.loops[1].owner, "orca:Alpha");
         assert_eq!(ledger.loops[1].rule.as_deref(), Some("orca_waiting"));
 
         // Same poll again: nothing new.
-        assert!(apply(&mut ledger, &p, 60, now).is_empty());
+        assert!(apply(&mut ledger, &p, &c(), now).is_empty());
 
-        // Messenger's query fails: its loops stay open.
+        // Alpha's query fails: its loops stay open.
         let failed = poll(&mut |args: &[&str]| match (args[1], bot(args)) {
             ("list", _) => Ok(BOTS.into()),
-            (_, "Messenger") => Err("down".into()),
+            (_, "Alpha") => Err("down".into()),
             _ => Ok(r#"{"ok":true,"result":{"items":[]}}"#.into()),
         })
         .unwrap();
-        apply(&mut ledger, &failed, 60, now);
+        apply(&mut ledger, &failed, &c(), now);
         assert!(ledger.loops.iter().all(|l| l.is_open()));
 
         // Items gone from a bot that answered: closed.
         let empty = poll(&mut runner(r#"{"ok":true,"result":{"items":[]}}"#, false)).unwrap();
-        let changed = apply(&mut ledger, &empty, 60, now);
+        let changed = apply(&mut ledger, &empty, &c(), now);
         assert_eq!(changed.len(), 2);
         assert!(ledger.loops.iter().all(|l| !l.is_open()));
     }
@@ -303,7 +314,7 @@ mod tests {
         let mut bad = |_: &[&str]| Ok::<_, String>("not json".into());
         assert!(poll(&mut bad).is_err());
         let p = poll(&mut runner(MESSENGER, true)).unwrap();
-        assert!(!p.bots.contains("Trading PM"));
+        assert!(!p.bots.contains("Beta"));
     }
 
     fn one_item(
@@ -317,7 +328,7 @@ mod tests {
 
     #[test]
     fn waiting_with_a_wake_is_due_after_the_wake_plus_grace() {
-        // Shape copied from a real SiM item (Trading PM #24, 2026-12-21):
+        // Shape copied from a real item (2026-12-21):
         // wait.at equals lastActivityAt; the wake is on the automation link.
         let item = r#"{"number":24,"status":"waiting","title":"P3","wait":{"text":"after reboot","at":1797842013910},
             "lastActivityAt":1797842014919,"links":[{"kind":"dispatch","ref":"x"},
@@ -332,7 +343,7 @@ mod tests {
             "inactive link ignored"
         );
         let mut ledger = Ledger::default();
-        apply(&mut ledger, &p, 60, Utc::now());
+        apply(&mut ledger, &p, &c(), Utc::now());
         let l = &ledger.loops[0];
         assert_eq!(l.created, it.wait_since.unwrap(), "waiting since wait.at");
         assert_eq!(
@@ -344,16 +355,16 @@ mod tests {
 
     #[test]
     fn waiting_times_in_rfc3339_and_no_wake_uses_the_rule() {
-        let item = r#"{"number":9,"status":"waiting","title":"reboot","wait":{"text":"JK","at":"2026-12-21T01:00:00Z"},
+        let item = r#"{"number":9,"status":"waiting","title":"reboot","wait":{"text":"the user","at":"2026-12-21T01:00:00Z"},
             "lastActivityAt":"2026-12-21T01:00:05Z","links":[{"kind":"automation","ref":"a","active":true,"wakesAt":"2026-12-22T00:00:00+08:00"}]}"#;
         let p = poll(&mut one_item(item)).unwrap();
         assert_eq!(p.items[0].wait_since, Some(t("2026-12-21T01:00:00Z")));
         assert_eq!(p.items[0].wakes_at, Some(t("2026-12-21T16:00:00Z")));
-        let bare = r#"{"number":9,"status":"waiting","title":"reboot","wait":{"text":"JK","at":1797818546788},
+        let bare = r#"{"number":9,"status":"waiting","title":"reboot","wait":{"text":"the user","at":1797818546788},
             "lastActivityAt":1797818546788,"links":[{"kind":"automation","ref":"a","active":false}]}"#;
         let p = poll(&mut one_item(bare)).unwrap();
         let mut ledger = Ledger::default();
-        apply(&mut ledger, &p, 60, Utc::now());
+        apply(&mut ledger, &p, &c(), Utc::now());
         assert_eq!(ledger.loops[0].rule.as_deref(), Some("orca_waiting"));
         assert_eq!(ledger.loops[0].check_back_at, None);
     }
@@ -364,7 +375,7 @@ mod tests {
             r#"{"number":7,"status":"needs_you","title":"Pick","lastActivityAt":1797818546788}"#;
         let now = t("2026-12-21T02:00:00Z");
         let mut ledger = Ledger::default();
-        apply(&mut ledger, &poll(&mut one_item(item)).unwrap(), 60, now);
+        apply(&mut ledger, &poll(&mut one_item(item)).unwrap(), &c(), now);
         assert!(ledger.loops[0].is_open());
         let mut paused = |args: &[&str]| -> Result<String, String> {
             match args[1] {
@@ -376,12 +387,12 @@ mod tests {
         };
         let p = poll(&mut paused).unwrap();
         assert!(p.paused.contains("PM") && !p.bots.contains("PM"));
-        apply(&mut ledger, &p, 60, now);
+        apply(&mut ledger, &p, &c(), now);
         assert_eq!(
             ledger.loops[0].close_evidence.as_deref(),
             Some("Orca bot paused")
         );
-        apply(&mut ledger, &poll(&mut one_item(item)).unwrap(), 60, now);
+        apply(&mut ledger, &poll(&mut one_item(item)).unwrap(), &c(), now);
         assert_eq!(ledger.loops.len(), 2);
         assert!(ledger.loops[1].is_open(), "unpaused: a fresh loop");
     }
@@ -397,7 +408,7 @@ mod tests {
         let now = t("2026-12-21T02:00:00Z");
         let mut ledger = Ledger::default();
         let p = poll(&mut runner(MESSENGER, false)).unwrap();
-        apply(&mut ledger, &p, 60, now);
+        apply(&mut ledger, &p, &c(), now);
         for broken in [
             r#"{"ok":true,"result":{}}"#,
             r#"{"ok":true,"result":{"items":null}}"#,
@@ -405,13 +416,13 @@ mod tests {
             "garbage",
         ] {
             let p = poll(&mut runner(broken, false)).unwrap();
-            assert!(!p.bots.contains("Messenger"));
-            apply(&mut ledger, &p, 60, now);
+            assert!(!p.bots.contains("Alpha"));
+            apply(&mut ledger, &p, &c(), now);
             assert!(ledger.loops.iter().all(|l| l.is_open()), "{broken}");
         }
         // Items with a bad status or no number are skipped, not fatal.
         let odd = r#"{"ok":true,"result":{"items":[{"status":"needs_you"},{"number":3,"status":"done"},"x"]}}"#;
         let p = poll(&mut runner(odd, false)).unwrap();
-        assert!(p.items.is_empty() && p.bots.contains("Messenger"));
+        assert!(p.items.is_empty() && p.bots.contains("Alpha"));
     }
 }

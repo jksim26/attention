@@ -1,13 +1,17 @@
 [package]
 name = "attention"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Open-loops ledger and plain-code timers that tell JK when an agent task went stale or needs him"
+description = "Open-loops ledger (goals, tasks, decisions) and plain-code timers that tell a user, through their main agent, when agent work went stale or needs them"
 license = "MIT"
 repository = "https://github.com/jksim26/attention"
 
 [dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
 tiny_http = "0.12"
+url = "2"
