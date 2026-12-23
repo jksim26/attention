@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::codex;
 use crate::expect;
 
 pub const KINDS: [&str; 5] = [
@@ -193,6 +194,9 @@ pub struct Ledger {
     /// Expectation id -> when it was last checked and since when it fails.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expectations: BTreeMap<String, expect::State>,
+    /// The Codex usage-limit outage now running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_outage: Option<codex::Outage>,
 }
 
 impl Ledger {

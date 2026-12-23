@@ -9,7 +9,8 @@ config (`<root>/config.json`), never code.
   commitments, decisions and waits; computed priority (deadline, urgent,
   money/risk, goal link, wait age); stated vs inferred origin; one-call
   strike-out; a report cursor for a daily brief.
-- Sensors: Claude Code `Notification`/`Stop` hooks, Orca bot items, and
+- Sensors: Claude Code `Notification`/`Stop` hooks, a Codex usage-limit hook
+  ([details](docs/codex-usage.md)), Orca bot items, and
   expectation checks (a file exists, is fresh, contains a line, a command
   exits 0).
 - Escalation: owner agent first, then the main agent; urgent at once, the
@@ -112,7 +113,12 @@ attention setup --plan      # preview
 attention setup
 ```
 
-Run it again if you move the binary.
+Run it again if you move the binary. If the server uses a `--root` other than
+the default, pass the same `--root` here too.
+
+If you use Codex, `attention setup --codex` adds a hook that alerts you once
+when Codex runs out of usage and once when it is back; trust it with `/hooks`
+in Codex afterwards. See [docs/codex-usage.md](docs/codex-usage.md).
 
 ### 4. Run the server
 
@@ -238,7 +244,8 @@ substring) and `command` (an argv that must exit 0, `timeout_sec` default
 
 ```
 attention setup [--plan] [--settings FILE]   install the Claude Code hooks (idempotent)
-attention hook notification|stop             Claude Code hook (reads stdin, never fails)
+attention setup --codex [--plan]             install the Codex usage-limit hook (idempotent)
+attention hook notification|stop|codex       Claude Code or Codex hook (reads stdin, never fails)
 attention tick [--dry-run]                   one pass: sensors, checks, digest, morning report, escalation
 attention mcp                                MCP over stdio
 attention serve [--bind ADDR]                MCP over HTTP, the OAuth door if configured, a tick every 60 s
@@ -258,8 +265,9 @@ Every command takes `--root DIR`.
    the scheduled task (Windows).
 2. Remove the Claude Code hooks: restore `~/.claude/settings.json.attention-bak`
    if nothing else changed since `attention setup`, or delete the hook
-   entries whose command ends in `attention hook notification` or
-   `attention hook stop` from `~/.claude/settings.json`.
+   entries whose command runs `attention hook notification` or
+   `attention hook stop` from `~/.claude/settings.json`. For Codex, see
+   [docs/codex-usage.md](docs/codex-usage.md#remove).
 3. Remove the MCP server from each agent (`claude mcp remove attention`,
    or the client's settings), and the promise-capture rule from its
    instructions.

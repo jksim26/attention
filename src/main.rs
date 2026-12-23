@@ -3,6 +3,7 @@
 //! them, through a configured main agent.
 
 mod claude;
+mod codex;
 mod config;
 mod digest;
 mod engine;
@@ -30,7 +31,8 @@ const USAGE: &str = "\
 attention: tells the user, through their main agent, when agent work went stale or needs them
 
   attention setup [--plan] [--settings FILE]   install the Claude Code hooks (idempotent)
-  attention hook notification|stop             Claude Code hook (reads stdin, never fails)
+  attention setup --codex [--plan]             install the Codex usage-limit hook (idempotent)
+  attention hook notification|stop|codex       Claude Code or Codex hook (reads stdin, never fails)
   attention tick [--dry-run]                   one pass: sensors, digest, timers, escalation
   attention mcp                                MCP over stdio
   attention serve [--bind ADDR]                MCP over HTTP at /mcp, the OAuth door if
@@ -140,15 +142,27 @@ fn hook(mut args: Vec<String>) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("notification") => claude::on_notification(&store, &config, &input, now),
         Some("stop") => claude::on_stop(&store, &config, &input, now),
-        _ => Err("usage: attention hook notification|stop".into()),
+        Some("codex") => codex::on_model_request(&store, &config, &input, now),
+        _ => Err("usage: attention hook notification|stop|codex".into()),
     }
 }
 
 fn cmd_setup(mut args: Vec<String>) -> Result<(), String> {
     let plan = flag(&mut args, "--plan");
+    let codex = flag(&mut args, "--codex");
+    // A hook sees neither the server's --root nor its environment.
+    let options = match take(&mut args, "--root") {
+        Some(root) => format!(" --root \"{}\"", root.replace('\\', "/")),
+        None => String::new(),
+    };
+    let (hooks, default_path) = if codex {
+        (codex::HOOKS, codex::hooks_path())
+    } else {
+        (claude::HOOKS, claude::settings_path())
+    };
     let path = take(&mut args, "--settings")
         .map(PathBuf::from)
-        .or_else(claude::settings_path)
+        .or(default_path)
         .ok_or("no home folder; pass --settings")?;
     no_more(&args)?;
     let exe = std::env::current_exe()
@@ -160,7 +174,7 @@ fn cmd_setup(mut args: Vec<String>) -> Result<(), String> {
     } else {
         exe
     };
-    println!("{}", claude::setup(&path, &exe, plan)?);
+    println!("{}", claude::setup(&path, hooks, &exe, &options, plan)?);
     Ok(())
 }
 
