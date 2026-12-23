@@ -9,6 +9,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use serde_json::json;
 
 use crate::claude;
+use crate::codex;
 use crate::config::Config;
 use crate::digest;
 use crate::expect;
@@ -149,7 +150,7 @@ pub struct Planned {
     pub text: String,
 }
 
-/// One pass: Orca sensor, expectation checks, Claude sessions that moved on,
+/// One pass: Codex logs, Orca sensor, expectation checks, Claude sessions that moved on,
 /// digest, morning report, escalation.
 ///
 /// Sensors, triggers and checks run before the lock is taken. The ledger lock is held only to fold in sensor results and claim sends,
@@ -165,10 +166,14 @@ pub fn tick(
 ) -> Result<Vec<String>, String> {
     let found = orca::poll(orca_run);
     let (readings, digest_report) = digest::read_all(config);
-    let checks = expect::run_due(config, &store.read()?, now);
+    let before = store.read()?;
+    let checks = expect::run_due(config, &before, now);
+    let codex_logs = codex::read(config, &before.codex_usage, now);
     let prepare = |ledger: &mut Ledger| {
         let mut report = config.upgrade_warnings(ledger);
         report.extend(digest_report.iter().cloned());
+        report.extend(codex_logs.report.iter().cloned());
+        codex::apply(ledger, config, &codex_logs, now);
         match &found {
             Ok(p) => report.extend(orca::apply(ledger, p, config, now)),
             Err(e) => report.push(format!("orca: {e} (nothing closed)")),
@@ -222,6 +227,7 @@ fn record(
                     continue;
                 };
                 l.sending_since = None;
+                l.unconfirmed = !ok;
                 if ok {
                     l.escalations.push(Escalation {
                         stage: stage.clone(),
@@ -389,10 +395,11 @@ fn claim(
     let mut items = Vec::new();
     for &i in idx {
         text.push('\n');
-        text += &line(&ledger.loops[i], ledger, now);
         let l = &mut ledger.loops[i];
-        l.sending_since = Some(now);
+        // A lease that ran out: the send may have gone out before a crash.
+        l.unconfirmed |= l.sending_since.replace(now).is_some();
         items.push((l.id.clone(), stage.to_string(), l.created));
+        text += &line(&ledger.loops[i], ledger, now);
     }
     Planned {
         what: What::Loops { items, batch },
@@ -440,6 +447,12 @@ pub fn line(l: &Loop, ledger: &Ledger, now: DateTime<Utc>) -> String {
     }
     if let Some(d) = &l.reversible_default {
         text += &format!("\n  If no answer: {d} (reversible; Attention does not act on it)");
+    }
+    if l.unconfirmed {
+        text += &format!(
+            "\n  Sent before without confirmation: skip it if you already handled {}",
+            l.id
+        );
     }
     text
 }
@@ -800,6 +813,21 @@ mod tests {
         assert_eq!(ledger.loops[0].escalations.len(), 1);
         assert_eq!(ledger.loops[0].sending_since, None);
         assert!(!s.root().join("loops.lock").exists());
+    }
+
+    #[test]
+    fn a_send_never_recorded_is_retried_with_the_same_id_and_marked() {
+        let start = t("2026-12-21T02:00:00Z");
+        let mut l = item("att-1", "user", start);
+        l.urgent = true;
+        let s = store_with(vec![l]);
+        // A crash after the send and before the result was saved.
+        s.with(|l| plan(l, &cfg(), start)).unwrap();
+        assert!(run(&s, &cfg(), start + Duration::minutes(1)).is_empty());
+        let sent = run(&s, &cfg(), start + Duration::minutes(LEASE_MIN));
+        assert!(sent[0].2.contains("[att-1]") && sent[0].2.contains("already handled att-1"));
+        assert!(run(&s, &cfg(), start + Duration::minutes(30)).is_empty());
+        assert!(!s.read().unwrap().loops[0].unconfirmed);
     }
 
     #[test]

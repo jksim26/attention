@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::codex;
 use crate::expect;
 
 pub const KINDS: [&str; 5] = [
@@ -97,6 +98,9 @@ pub struct Loop {
     /// A send claimed for this loop and not yet recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sending_since: Option<DateTime<Utc>>,
+    /// An earlier send failed or was never recorded, so it may have arrived.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unconfirmed: bool,
 }
 
 impl Loop {
@@ -130,6 +134,7 @@ impl Loop {
             snoozed_until: None,
             escalations: Vec::new(),
             sending_since: None,
+            unconfirmed: false,
         }
     }
 
@@ -145,6 +150,13 @@ impl Loop {
         )
     }
 
+    /// Whether the main agent got this episode.
+    pub fn told_main(&self) -> bool {
+        self.escalations
+            .iter()
+            .any(|e| e.stage == "main" && e.episode == self.created)
+    }
+
     pub fn is_open(&self) -> bool {
         self.status != "closed"
     }
@@ -158,6 +170,10 @@ impl Loop {
 
 fn inferred() -> String {
     "inferred_by_agent".into()
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 fn is_false(b: &bool) -> bool {
@@ -193,6 +209,9 @@ pub struct Ledger {
     /// Expectation id -> when it was last checked and since when it fails.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expectations: BTreeMap<String, expect::State>,
+    /// Codex usage limits and how far Codex's logs were read.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub codex_usage: codex::Usage,
 }
 
 impl Ledger {
@@ -270,7 +289,7 @@ impl Store {
 /// `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`); a reader or a virus
 /// scanner holding the target open for a moment can still make Windows
 /// refuse, so that case is retried briefly.
-fn replace(temp: &Path, target: &Path) -> Result<(), String> {
+pub fn replace(temp: &Path, target: &Path) -> Result<(), String> {
     let mut tries = 0;
     loop {
         match fs::rename(temp, target) {

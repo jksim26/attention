@@ -3,6 +3,7 @@
 //! them, through a configured main agent.
 
 mod claude;
+mod codex;
 mod config;
 mod digest;
 mod engine;
@@ -14,6 +15,7 @@ mod orca;
 mod priority;
 mod rule;
 mod serve;
+mod shell;
 mod tools;
 
 use std::io::{BufRead, Read, Write};
@@ -44,7 +46,7 @@ attention: tells the user, through their main agent, when agent work went stale 
 
 Options: --root DIR (else ATTENTION_ROOT, else ~/.attention)
 Config: <root>/config.json (roles, wake channel, thresholds, digest, oauth, morning_report_at,
-  expectations); see docs/phase-2-spec.md and docs/phase-3-spec.md
+  expectations, codex_homes); see docs/phase-2-spec.md, docs/phase-3-spec.md, docs/codex-usage.md
 Environment (overrides the file): ATTENTION_TOKEN (serve bearer token, 16+ characters),
   ATTENTION_QUIET, ATTENTION_PERMISSION_MIN, ATTENTION_IDLE_MIN, ATTENTION_ORCA_MIN,
   ATTENTION_ORCA_WAIT_MIN, ATTENTION_OWNER_GRACE_MIN, ATTENTION_ORCA (orca),
@@ -130,13 +132,13 @@ fn no_more(args: &[String]) -> Result<(), String> {
 
 fn hook(mut args: Vec<String>) -> Result<(), String> {
     let store = store(&mut args)?;
-    let config = Config::load(store.root())?;
     let mut text = String::new();
     std::io::stdin()
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())?;
     let input: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let now = Utc::now();
+    let config = Config::load(store.root())?;
     match args.first().map(String::as_str) {
         Some("notification") => claude::on_notification(&store, &config, &input, now),
         Some("stop") => claude::on_stop(&store, &config, &input, now),
@@ -146,21 +148,29 @@ fn hook(mut args: Vec<String>) -> Result<(), String> {
 
 fn cmd_setup(mut args: Vec<String>) -> Result<(), String> {
     let plan = flag(&mut args, "--plan");
+    let word = |path: PathBuf| -> Result<String, String> {
+        let path = path.to_str().ok_or("a path is not valid Unicode")?;
+        if cfg!(windows) {
+            Ok(shell::quote(&path.replace('\\', "/")))
+        } else {
+            Ok(shell::quote(path))
+        }
+    };
+    // A hook sees neither the server's --root nor its environment or folder.
+    let options = match take(&mut args, "--root") {
+        Some(root) => {
+            let root = std::path::absolute(root).map_err(|e| e.to_string())?;
+            format!(" --root {}", word(root)?)
+        }
+        None => String::new(),
+    };
     let path = take(&mut args, "--settings")
         .map(PathBuf::from)
         .or_else(claude::settings_path)
         .ok_or("no home folder; pass --settings")?;
     no_more(&args)?;
-    let exe = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let exe = if exe.contains(' ') {
-        format!("\"{exe}\"")
-    } else {
-        exe
-    };
-    println!("{}", claude::setup(&path, &exe, plan)?);
+    let exe = word(std::env::current_exe().map_err(|e| e.to_string())?)?;
+    println!("{}", claude::setup(&path, &exe, &options, plan)?);
     Ok(())
 }
 

@@ -9,7 +9,8 @@ config (`<root>/config.json`), never code.
   commitments, decisions and waits; computed priority (deadline, urgent,
   money/risk, goal link, wait age); stated vs inferred origin; one-call
   strike-out; a report cursor for a daily brief.
-- Sensors: Claude Code `Notification`/`Stop` hooks, Orca bot items, and
+- Sensors: Claude Code `Notification`/`Stop` hooks, Codex usage limits
+  ([details](docs/codex-usage.md)), Orca bot items, and
   expectation checks (a file exists, is fresh, contains a line, a command
   exits 0).
 - Escalation: owner agent first, then the main agent; urgent at once, the
@@ -105,14 +106,15 @@ If you use Claude Code, `attention setup` adds `Notification` and `Stop`
 hooks to `~/.claude/settings.json` (found from `USERPROFILE` on Windows,
 `HOME` on macOS and Linux), so a session waiting on you becomes a loop. It
 keeps your other hooks, is safe to run twice, and backs up the old file to
-`settings.json.attention-bak`.
+`settings.json.attention-bak` (then `.attention-bak.1` and so on).
 
 ```sh
 attention setup --plan      # preview
 attention setup
 ```
 
-Run it again if you move the binary.
+Run it again if you move the binary. If the server uses a `--root` other than
+the default, pass the same `--root` here too.
 
 ### 4. Run the server
 
@@ -234,6 +236,13 @@ Check types: `file_exists`, `file_max_age_min`, `file_contains` (plain
 substring) and `command` (an argv that must exit 0, `timeout_sec` default
 30). Use absolute paths. Details: [Phase 3 spec, section 3](docs/phase-3-spec.md#3-expectation-checks).
 
+### 9. Codex usage limits
+
+With `"codex_homes": ["/home/me/.codex"]` (absolute paths), Attention tells
+you once when Codex runs out of usage and once when it works again. It reads
+Codex's session logs and installs nothing in Codex. See
+[docs/codex-usage.md](docs/codex-usage.md).
+
 ## Commands
 
 ```
@@ -258,7 +267,7 @@ Every command takes `--root DIR`.
    the scheduled task (Windows).
 2. Remove the Claude Code hooks: restore `~/.claude/settings.json.attention-bak`
    if nothing else changed since `attention setup`, or delete the hook
-   entries whose command ends in `attention hook notification` or
+   entries whose command runs `attention hook notification` or
    `attention hook stop` from `~/.claude/settings.json`.
 3. Remove the MCP server from each agent (`claude mcp remove attention`,
    or the client's settings), and the promise-capture rule from its
@@ -270,4 +279,4 @@ To roll back to an older build, check out its commit and rebuild (or
 `cargo install --git https://github.com/jksim26/attention --rev <commit>`).
 The ledger stays readable by older builds; they ignore and drop the keys
 they do not know. Older builds reject config keys they do not know, so
-remove `morning_report_at` and `expectations` before going back to Phase 2.
+remove `morning_report_at`, `expectations` and `codex_homes` before going back.
