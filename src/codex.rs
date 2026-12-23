@@ -255,7 +255,10 @@ pub fn read(root: &Path) -> Intake {
         }
         intake.files.push(path);
     }
-    intake.findings.sort_by_key(|f| f.event.ended);
+    // By id too, so that folder order never matters.
+    intake
+        .findings
+        .sort_by(|a, b| (a.event.ended, &a.event.id).cmp(&(b.event.ended, &b.event.id)));
     intake
 }
 
