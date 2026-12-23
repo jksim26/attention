@@ -90,9 +90,14 @@ struct Outage {
     /// The model refused last.
     model: String,
     resets_at: Option<DateTime<Utc>>,
+    /// The latest reading with room after `resets_at`: a refusal by one of these
+    /// windows is a new outage, whether or not a recovery was ever proven.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    room: Vec<Window>,
 }
 
-/// A turn that ended refused by the usage limit, or well.
+/// A turn that ended refused by the usage limit, or well; or a reading with
+/// room.
 #[derive(Debug, Clone)]
 struct Event {
     at: DateTime<Utc>,
@@ -103,8 +108,16 @@ struct Event {
     turn_started: DateTime<Utc>,
     model: String,
     windows: Vec<Window>,
-    /// Codex's error text; `None` for a turn that ended well.
-    refusal: Option<String>,
+    what: What,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum What {
+    /// With Codex's error text.
+    Refused(String),
+    Worked,
+    /// A response came and left room in every window.
+    Room,
 }
 
 /// What one tick read.
@@ -210,7 +223,7 @@ fn follow(
         }
         if cursor.offset == 0 || cursor.account.is_some() {
             if let Some(event) = step(cursor, &line).filter(|e| e.at >= since) {
-                if event.refusal.is_none() && event.at > settled {
+                if event.what == What::Worked && event.at > settled {
                     return Ok(());
                 }
                 events.push(event);
@@ -221,7 +234,7 @@ fn follow(
 }
 
 /// Take one line into the cursor; an event when it ends a turn, which changes
-/// nothing in the cursor.
+/// nothing in the cursor, or reads room.
 fn step(cursor: &mut Cursor, line: &[u8]) -> Option<Event> {
     // Most lines are conversation: skip them unparsed.
     const KINDS: [&str; 6] = [
@@ -250,6 +263,19 @@ fn step(cursor: &mut Cursor, line: &[u8]) -> Option<Event> {
         "event_msg" => p["type"].as_str()?,
         kind => kind,
     };
+    let event = |cursor: &Cursor, at, what| {
+        let turn_started = cursor.turn_started?;
+        let fresh = (turn_started - cursor.created).num_seconds().abs() <= FRESH_SEC;
+        Some(Event {
+            at,
+            account: cursor.account.clone()?,
+            proven: cursor.turns == 1 && fresh,
+            turn_started,
+            model: cursor.model.clone(),
+            windows: cursor.windows.clone(),
+            what,
+        })
+    };
     match kind {
         "session_meta" if cursor.offset == 0 => {
             // Another provider can refuse with the same words over its own quota.
@@ -270,17 +296,21 @@ fn step(cursor: &mut Cursor, line: &[u8]) -> Option<Event> {
         "token_count" => {
             if let Some(reading) = windows(&p["rate_limits"]) {
                 cursor.windows = reading;
+                // Codex can repeat an old reading; one of its windows is over.
+                let live = |w: &Window| w.resets_at > at.timestamp();
+                if has_room(&cursor.windows) && cursor.windows.iter().all(live) {
+                    return event(cursor, at, What::Room);
+                }
             }
         }
         "task_complete" => {
             let at = on_time("completed_at")?;
-            let turn_started = cursor.turn_started?;
-            let refusal = if p["error"].is_null() {
+            let what = if p["error"].is_null() {
                 // An answer, not only the usage of a response cut short.
                 p["last_agent_message"]
                     .as_str()
                     .filter(|_| cursor.answered)?;
-                None
+                What::Worked
             } else {
                 let message = p["error"]["message"].as_str().unwrap_or("");
                 if p["error"]["codex_error_info"] != "usage_limit_exceeded"
@@ -288,18 +318,9 @@ fn step(cursor: &mut Cursor, line: &[u8]) -> Option<Event> {
                 {
                     return None;
                 }
-                Some(message.to_string())
+                What::Refused(message.to_string())
             };
-            let fresh = (turn_started - cursor.created).num_seconds().abs() <= FRESH_SEC;
-            return Some(Event {
-                at,
-                account: cursor.account.clone()?,
-                proven: cursor.turns == 1 && fresh,
-                turn_started,
-                model: cursor.model.clone(),
-                windows: cursor.windows.clone(),
-                refusal,
-            });
+            return event(cursor, at, what);
         }
         _ => {}
     }
@@ -329,6 +350,10 @@ fn windows(limits: &Value) -> Option<Vec<Window>> {
         })
         .collect();
     (!all.is_empty()).then_some(all)
+}
+
+fn has_room(windows: &[Window]) -> bool {
+    !windows.is_empty() && windows.iter().all(|w| w.used_percent < 100.0)
 }
 
 /// Codex's `UsageLimitReachedError` text for the account's own limit. "... usage
@@ -402,9 +427,17 @@ pub fn apply(ledger: &mut Ledger, config: &Config, intake: &Intake, now: DateTim
     usage.logs.retain(|_, c| c.touched >= since);
     events.sort_by_key(|e| e.at);
     for e in &events {
-        match &e.refusal {
-            Some(error) => refused(ledger, config, e, error, now),
-            None => worked(ledger, config, e, now),
+        match &e.what {
+            What::Refused(error) => refused(ledger, config, e, error, now),
+            What::Worked => worked(ledger, config, e, now),
+            What::Room => {
+                for o in &mut ledger.codex_usage.outages {
+                    let over = |r| e.at > r + Duration::minutes(1);
+                    if o.account == e.account && o.resets_at.is_some_and(over) {
+                        o.room = e.windows.clone();
+                    }
+                }
+            }
         }
     }
 }
@@ -428,7 +461,19 @@ fn refused(ledger: &mut Ledger, config: &Config, e: &Event, error: &str, now: Da
     }
     let reset = reset_time(error, e.at);
     let title = title(limit_name(&e.windows, reset, e.at), reset, now);
-    if let Some(at) = outage_of(&usage.outages, e, reset) {
+    let mut known = outage_of(&usage.outages, e, reset);
+    // This window had room after the outage's own reset, and is now used up.
+    let renewed = |at: &usize| {
+        let room = &usage.outages[*at].room;
+        reset.is_some_and(|r| room.iter().any(|w| resets_with(w, r)))
+    };
+    if let Some(at) = known.filter(renewed) {
+        let key = out_key(&usage.outages.remove(at));
+        retire(ledger, &key, "a later limit was hit", "; since reset", now);
+        known = None;
+    }
+    let usage = &mut ledger.codex_usage;
+    if let Some(at) = known {
         let o = &mut usage.outages[at];
         if e.at > o.last_refusal {
             o.last_refusal = e.at;
@@ -454,6 +499,7 @@ fn refused(ledger: &mut Ledger, config: &Config, e: &Event, error: &str, now: Da
         last_refusal: e.at,
         model: e.model.clone(),
         resets_at: reset,
+        room: Vec::new(),
     };
     let key = out_key(&outage);
     usage.outages.push(outage);
@@ -471,7 +517,7 @@ fn refused(ledger: &mut Ledger, config: &Config, e: &Event, error: &str, now: Da
 /// the turn began after the last refusal, and it drew on the refused allowance:
 /// the same model, or any model that then read room in the account's own limit.
 fn worked(ledger: &mut Ledger, config: &Config, e: &Event, now: DateTime<Utc>) {
-    let room = !e.windows.is_empty() && e.windows.iter().all(|w| w.used_percent < 100.0);
+    let room = has_room(&e.windows);
     let usage = &mut ledger.codex_usage;
     let Some(at) = usage.outages.iter().position(|o| {
         e.proven
@@ -987,6 +1033,67 @@ mod tests {
         assert_eq!(s.tick(min(201)).len(), 1);
         s.exec_worked(B, min(202), min(203));
         assert!(s.tick(min(204))[0].contains(BACK));
+    }
+
+    #[test]
+    fn a_continuing_thread_alerts_once_for_each_used_up_window() {
+        // Read tick by tick, and all at once.
+        for ticks in [true, false] {
+            let s = Sim::new();
+            let mut sent = Vec::new();
+            let log = s.session(min(-1), A, "openai");
+            log.turn(min(-1), "m1");
+            log.refused(min(0), 120);
+            // It goes on after the reset, and uses up the next 5 hours.
+            log.turn(min(130), "m1");
+            log.usage(min(131), (430, 5.0), (WEEK, 50.0));
+            log.worked(min(132));
+            if ticks {
+                sent.extend(s.tick(min(133)));
+            }
+            log.turn(min(300), "m1");
+            log.usage(min(301), (430, 100.0), (WEEK, 60.0));
+            for n in [302, 304, 306] {
+                log.refused(min(n), 430);
+                if ticks {
+                    sent.extend(s.tick(min(n)));
+                }
+                log.turn(min(n + 1), "m1");
+            }
+            // Refused elsewhere too: still that window.
+            s.exec_refused(A, min(308), 430);
+            // Then the week: usable after the reset, and used up later.
+            log.usage(min(440), (740, 5.0), (WEEK, 99.0));
+            log.usage(min(441), (740, 9.0), (WEEK, 100.0));
+            log.refused(min(442), WEEK);
+            s.exec_refused(A, min(443), WEEK);
+            sent.extend(s.tick(min(450)));
+            let sent = sent.concat();
+            assert_eq!(sent.matches(OUT).count(), 3, "{sent}");
+            assert!(!sent.contains(BACK), "{sent}");
+            assert_eq!(s.state(), (1, 3));
+        }
+    }
+
+    #[test]
+    fn a_later_limit_without_room_in_between_is_the_same_outage() {
+        let s = Sim::new();
+        let log = s.session(min(-10), A, "openai");
+        log.turn(min(-10), "m1");
+        log.usage(min(-9), (120, 90.0), (WEEK, 99.0));
+        log.refused(min(0), 120);
+        assert_eq!(s.tick(min(0)).len(), 1);
+        // The week was used up too. An old reading repeated after the reset
+        // shows room, as does one from before it; neither is news.
+        log.turn(min(1), "m1");
+        log.usage(min(2), (120, 90.0), (WEEK, 99.0));
+        log.usage(min(130), (120, 90.0), (WEEK, 99.0));
+        log.refused(min(131), WEEK);
+        log.turn(min(132), "m1");
+        log.usage(min(133), (440, 0.0), (WEEK, 100.0));
+        log.refused(min(134), WEEK);
+        assert!(s.tick(min(135)).is_empty());
+        assert_eq!(s.state(), (1, 1));
     }
 
     #[test]

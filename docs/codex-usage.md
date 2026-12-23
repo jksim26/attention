@@ -45,8 +45,11 @@ whatever is not proven changes nothing.
   with that reset time. If no reading has it, a reset over 5 hours away is the
   weekly limit, and a nearer one "probably the 5-hour limit".
 - **One alert per outage**: more refusals only update that item, and closing
-  it does not re-arm the alert. This holds until the recovery is seen, even if
-  another limit is hit in between.
+  it does not re-arm the alert.
+- **The next outage**: a new alert needs a recovery, or a reading with room in
+  every window after the old reset, followed by a refusal from one of those
+  windows. The second covers a session that simply stays open. A weekly limit
+  that was already used up behind a 5-hour one is still the same outage.
 - **Usable again**: the first turn of a new session on the refused account
   ends well, began after the last refusal, and used the refused model or read
   room in the account's own windows. A response that was cut short does not
@@ -76,7 +79,7 @@ whatever is not proven changes nothing.
   spend caps, and API-key quota.
 - If nobody starts a new session here after the reset, there is no recovery
   line until somebody does. Turns in sessions that were already open do not
-  count. Until then, a new outage on that account only updates the open one.
+  count, but the next outage in them is still told.
 - The log is Codex's internal format. This was checked with 0.167.0-alpha,
   0.171.0 and 0.179.0. If a release changes it, alerts stop until this is
   updated.
