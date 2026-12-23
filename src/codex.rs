@@ -1,99 +1,339 @@
-//! Sensor 2c: Codex running out of usage. No polling of Codex: its
-//! `PreModelRequest` and `PostModelRequest` hooks run around every model
-//! request. They only drop a small file under `<root>/codex` and take no lock,
-//! because Codex waits for the second one; the tick does the rest.
+//! Sensor 2c: Codex running out of usage, read from Codex's own session logs.
 //!
-//! - `start/<id>`: when a running request started.
-//! - `events/<id>.json`: a finished request the tick has yet to read.
-//! - `outage`: present while an outage may be open. Completed requests are
-//!   recorded only then.
+//! Codex appends every session to `<home>/sessions/**/rollout-*.jsonl`: a
+//! record per completed model request with the account's quota windows, and the
+//! error of each failed turn. The tick reads what is new there. Nothing runs
+//! inside Codex, so nothing can slow it or be lost with it.
+//!
+//! The ledger is saved with how far each log was read and what it said, in one
+//! write, so a crash neither skips nor doubles an event.
 
-use std::fs;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, Local, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::claude::{self, Hook};
 use crate::config::Config;
-use crate::ledger::{replace, Ledger, Loop};
+use crate::ledger::{Ledger, Loop};
 
 /// How many folders a title names.
 const NAMED: usize = 3;
-/// How many refused request ids are kept to spot a replayed hook.
-const REMEMBERED: usize = 100;
-/// A start file this old belongs to a Codex that died mid-request.
-const DEAD_START: StdDuration = StdDuration::from_secs(24 * 60 * 60);
+/// Logs untouched for this long are forgotten, and older lines are no news.
+const HORIZON_HOURS: i64 = 24;
+/// Codex reports one window's reset time a second or so apart.
+const SAME_WINDOW_SEC: i64 = 5;
+/// A turn copied from an imported or forked session has a new line time, but its
+/// old time in the payload.
+const COPIED_SEC: i64 = 60;
 
-/// One Codex home and account, whose usage limit is shared. Never removed, so
-/// its place in the ledger's list names it.
+/// What the ledger keeps about Codex usage.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct Quota {
-    pub home: String,
-    /// A hash of the account id. Codex leaves the id out of some sessions, so
-    /// only two known, different accounts count as different.
+pub struct Usage {
+    /// Lines before this are ignored; set on the first tick.
+    #[serde(default)]
+    since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    logs: BTreeMap<String, Cursor>,
+    #[serde(default)]
+    quotas: Vec<Quota>,
+}
+
+/// How far a log was read, and what the lines after that depend on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+struct Cursor {
+    offset: u64,
+    /// A hash of the account that created the session; `None` when the log
+    /// names none or uses another provider, and then it is not read further.
+    account: Option<String>,
+    cwd: String,
+    model: String,
+    turns: u32,
+    /// `None` before the first turn and in a copied one.
+    turn_started: Option<DateTime<Utc>>,
+    /// A completed request (time, model) whose quota reading comes next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
+    completed: Option<(DateTime<Utc>, String)>,
+    /// The session's latest quota reading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    windows: Vec<Window>,
+}
+
+/// One account's usage limit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+struct Quota {
+    account: String,
+    /// The latest reading of its windows: 5 hours and a week.
+    #[serde(default)]
+    windows: Vec<Window>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_refusal: Option<DateTime<Utc>>,
+    /// Refusals up to here are older than the proof that Codex works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usable_at: Option<DateTime<Utc>>,
     /// Kept beside the loops, not in one: the main agent may close the loop
     /// once the user knows, and that must not re-arm the alert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outage: Option<Outage>,
-    /// Start of the request that ended the last outage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usable_at: Option<DateTime<Utc>>,
-    /// The latest refused request ids.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub refused: Vec<String>,
+    outage: Option<Outage>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+struct Window {
+    minutes: i64,
+    resets_at: i64,
+    used_percent: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Outage {
-    pub since: DateTime<Utc>,
-    /// End of the latest refused request.
-    pub last_failure: DateTime<Utc>,
-    /// The model it asked for.
-    pub model: String,
+    since: DateTime<Utc>,
+    /// The model refused last.
+    model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resets_at: Option<DateTime<Utc>>,
+    resets_at: Option<DateTime<Utc>>,
     /// Folders whose Codex requests were refused.
     #[serde(default)]
-    pub paused: Vec<String>,
+    paused: Vec<String>,
 }
 
-/// A finished request, as the hook leaves it for the tick.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One finished request, as its log tells it.
+#[derive(Debug)]
 struct Event {
-    id: String,
-    /// The usage-limit error; `None` for a completed request.
-    error: Option<String>,
+    at: DateTime<Utc>,
+    account: String,
+    /// The creating account is surely the one in use: the session's first
+    /// turn. A later turn may follow a resume under another login.
+    account_in_use: bool,
+    turn_started: DateTime<Utc>,
     model: String,
     cwd: String,
-    transcript: Option<String>,
-    codex_home: String,
-    /// When the start was recorded, up to `START_DELAY_SEC` late; `None` when
-    /// it was not.
-    started: Option<DateTime<Utc>>,
-    ended: DateTime<Utc>,
+    /// A completed request's own quota reading; for a refused one, which has
+    /// none, the session's last.
+    windows: Vec<Window>,
+    result: Outcome,
 }
 
-/// An event with what its session transcript adds.
-struct Finding {
-    event: Event,
-    account: Option<String>,
-    limit: &'static str,
-    /// The account's own limits had room left after this request began.
-    has_room: bool,
+#[derive(Debug)]
+enum Outcome {
+    /// Refused by the usage limit, with Codex's error text.
+    Refused(String),
+    Completed,
 }
 
-/// What one tick read from `<root>/codex`.
+/// What one tick read.
 #[derive(Default)]
 pub struct Intake {
-    findings: Vec<Finding>,
-    files: Vec<PathBuf>,
+    since: Option<DateTime<Utc>>,
+    logs: BTreeMap<String, Cursor>,
+    events: Vec<Event>,
     pub report: Vec<String>,
+}
+
+/// Read what the configured Codex homes logged since the last tick. Changes
+/// nothing.
+pub fn read(config: &Config, usage: &Usage, now: DateTime<Utc>) -> Intake {
+    let mut intake = Intake::default();
+    if config.codex_homes.is_empty() {
+        return intake;
+    }
+    let since = usage
+        .since
+        .map_or(now, |s| s.max(now - Duration::hours(HORIZON_HOURS)));
+    intake.since = Some(since);
+    for home in &config.codex_homes {
+        let sessions = home.join("sessions");
+        if !sessions.is_dir() {
+            intake
+                .report
+                .push(format!("codex: no folder {}", sessions.display()));
+        }
+        for path in logs_under(&sessions) {
+            // From the file itself: on Windows a folder lists an open file
+            // with its old size and time.
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta
+                .modified()
+                .map_or(true, |m| DateTime::<Utc>::from(m) < since)
+            {
+                continue;
+            }
+            let key = path.to_string_lossy().into_owned();
+            let mut cursor = usage.logs.get(&key).cloned().unwrap_or_default();
+            if meta.len() < cursor.offset {
+                cursor = Cursor::default(); // Rewritten: start over.
+            }
+            if meta.len() > cursor.offset {
+                if let Err(e) = follow(&path, &mut cursor, since, &mut intake.events) {
+                    intake
+                        .report
+                        .push(format!("codex: {}: {e}", path.display()));
+                }
+            }
+            intake.logs.insert(key, cursor);
+        }
+    }
+    intake.events.sort_by_key(|e| e.at);
+    intake
+}
+
+fn logs_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "jsonl") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Read whole new lines from `cursor` on; a line still being written waits.
+fn follow(
+    path: &Path,
+    cursor: &mut Cursor,
+    since: DateTime<Utc>,
+    events: &mut Vec<Event>,
+) -> std::io::Result<()> {
+    let mut log = BufReader::new(File::open(path)?);
+    log.seek(SeekFrom::Start(cursor.offset))?;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = log.read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            return Ok(());
+        }
+        if cursor.offset == 0 || cursor.account.is_some() {
+            if let Some(event) = step(cursor, &line).filter(|e| e.at >= since) {
+                events.push(event);
+            }
+        }
+        cursor.offset += n as u64;
+    }
+}
+
+/// Take one line into the cursor; an event when it finishes a request.
+fn step(cursor: &mut Cursor, line: &[u8]) -> Option<Event> {
+    // Most lines are conversation: skip them unparsed.
+    const KINDS: [&str; 6] = [
+        "session_meta",
+        "turn_context",
+        "task_started",
+        "token_usage_record",
+        "token_count",
+        "task_complete",
+    ];
+    let text = std::str::from_utf8(line).ok()?;
+    if !KINDS.iter().any(|k| text.contains(k)) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(text).ok()?;
+    let line_at = DateTime::parse_from_rfc3339(v["timestamp"].as_str()?)
+        .ok()?
+        .with_timezone(&Utc);
+    let p = &v["payload"];
+    let mut at = line_at;
+    // The payload's own clock, in whole seconds, bounds the line's.
+    let on_time = |key: &str| {
+        let own = Utc.timestamp_opt(p[key].as_i64()?, 0).single()?;
+        ((line_at - own).num_seconds().abs() <= COPIED_SEC)
+            .then(|| line_at.min(own + Duration::seconds(1)))
+    };
+    let kind = match v["type"].as_str()? {
+        "event_msg" => p["type"].as_str()?,
+        kind => kind,
+    };
+    let result = match kind {
+        "session_meta" if cursor.offset == 0 => {
+            // Another provider can refuse with the same words over its own quota.
+            if p["model_provider"] == "openai" {
+                cursor.account = p["creator_account_id"].as_str().map(hash);
+            }
+            cursor.cwd = p["cwd"].as_str().unwrap_or("").into();
+            return None;
+        }
+        "turn_context" => {
+            cursor.model = p["model"].as_str().unwrap_or("").into();
+            cursor.cwd = p["cwd"].as_str().unwrap_or(&cursor.cwd).into();
+            return None;
+        }
+        "task_started" => {
+            cursor.turns += 1;
+            cursor.turn_started = on_time("started_at");
+            cursor.completed = None;
+            return None;
+        }
+        "token_usage_record" => {
+            let model = p["model"].as_str().unwrap_or(&cursor.model).into();
+            cursor.completed = Some((at, model));
+            return None;
+        }
+        "token_count" => {
+            let reading = windows(&p["rate_limits"]);
+            // One reading per completed request; any other repeats an old one.
+            let request = cursor.completed.take()?;
+            cursor.windows = reading?;
+            (at, cursor.model) = request;
+            Outcome::Completed
+        }
+        "task_complete" => {
+            let message = p["error"]["message"].as_str().unwrap_or("");
+            if p["error"]["codex_error_info"] != "usage_limit_exceeded" || !is_usage_limit(message)
+            {
+                return None;
+            }
+            at = on_time("completed_at")?;
+            Outcome::Refused(message.into())
+        }
+        _ => return None,
+    };
+    Some(Event {
+        at,
+        account: cursor.account.clone()?,
+        account_in_use: cursor.turns == 1,
+        turn_started: cursor.turn_started?,
+        model: cursor.model.clone(),
+        cwd: cursor.cwd.clone(),
+        windows: cursor.windows.clone(),
+        result,
+    })
+}
+
+/// The ledger has no use for the account id itself.
+fn hash(id: &str) -> String {
+    let hash = Sha256::digest(id.as_bytes());
+    hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The windows of the account's own limit. Single models have other ids.
+fn windows(limits: &Value) -> Option<Vec<Window>> {
+    if limits["limit_id"] != "codex" {
+        return None;
+    }
+    let all: Vec<Window> = ["primary", "secondary"]
+        .iter()
+        .filter_map(|w| {
+            let w = &limits[w];
+            Some(Window {
+                minutes: w["window_minutes"].as_i64()?,
+                resets_at: w["resets_at"].as_i64()?,
+                used_percent: w["used_percent"].as_f64()?,
+            })
+        })
+        .collect();
+    (!all.is_empty()).then_some(all)
 }
 
 /// Codex's `UsageLimitReachedError` text for the account's own limit. The
@@ -126,26 +366,23 @@ fn reset_time(error: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     )
 }
 
-/// Which limit was hit. The error does not say, so look for the window with
-/// this reset time in the session's last rate-limit reading; without one, a
-/// reset more than 5 hours away cannot be the 5-hour limit.
+/// Whether the error's reset time, cut to the minute, is this window's.
+fn resets_with(window: &Window, reset: DateTime<Utc>) -> bool {
+    (-SAME_WINDOW_SEC..60 + SAME_WINDOW_SEC).contains(&(window.resets_at - reset.timestamp()))
+}
+
+/// The error does not name the limit: find the window with its reset time.
+/// Without one, a reset over 5 hours away cannot be the 5-hour limit.
 fn limit_name(
-    transcript: &[Value],
+    windows: &[Window],
     reset: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> &'static str {
     let Some(reset) = reset else {
         return "usage limit";
     };
-    let window = transcript.iter().rev().find_map(|line| {
-        let limits = &line["payload"]["rate_limits"];
-        ["primary", "secondary"].iter().find_map(|w| {
-            let w = &limits[w];
-            (w["resets_at"].as_i64()?.div_euclid(60) == reset.timestamp().div_euclid(60))
-                .then(|| w["window_minutes"].as_i64())?
-        })
-    });
-    match window {
+    let window = windows.iter().find(|w| resets_with(w, reset));
+    match window.map(|w| w.minutes) {
         Some(300) => "5-hour limit",
         Some(10080) => "weekly limit",
         Some(_) => "usage limit",
@@ -155,254 +392,103 @@ fn limit_name(
     }
 }
 
-/// `attention hook codex`. Must stay quick: Codex waits for it.
-pub fn on_hook(
-    root: &Path,
-    codex_home: &Path,
-    input: &Value,
-    now: DateTime<Utc>,
-) -> Result<(), String> {
-    let text = |key: &str| input[key].as_str().unwrap_or("").to_string();
-    // Older builds send no request id. A turn makes one request at a time, so
-    // there the turn finds the start, and the end time makes the event unique.
-    let numbered = !text("request_id").is_empty();
-    let mut id: String = if numbered {
-        format!("{}-{}", text("request_id"), input["attempt_number"])
-    } else {
-        format!("{}-{}", text("session_id"), text("turn_id"))
-    };
-    id.retain(|c| c.is_ascii_alphanumeric() || c == '-');
-    let dir = root.join("codex");
-    let start = dir.join("start").join(&id);
-    match input["hook_event_name"].as_str() {
-        Some("PreModelRequest") => return write(&start, &now.to_rfc3339()),
-        Some("PostModelRequest") => {}
-        _ => return Ok(()),
-    }
-    let started = recorded_start(&start);
-    let _ = fs::remove_file(&start);
-    let error = text("error");
-    let refused = match input["status"].as_str() {
-        Some("failed") if is_usage_limit(&error) => true,
-        Some("completed") if dir.join("outage").exists() => false,
-        _ => return Ok(()),
-    };
-    if !numbered {
-        id += &format!("-{}", now.timestamp_millis());
-    }
-    let event = Event {
-        id,
-        error: refused.then_some(error),
-        model: text("model"),
-        cwd: text("cwd"),
-        transcript: input["transcript_path"].as_str().map(String::from),
-        codex_home: codex_home.to_string_lossy().into_owned(),
-        started,
-        ended: now,
-    };
-    let body = serde_json::to_string(&event).map_err(|e| e.to_string())?;
-    write(
-        &dir.join("events").join(format!("{}.json", event.id)),
-        &body,
-    )?;
-    if refused {
-        write(&dir.join("outage"), "")?;
-    }
-    Ok(())
-}
-
-fn recorded_start(file: &Path) -> Option<DateTime<Utc>> {
-    let text = fs::read_to_string(file).ok()?;
-    let start = DateTime::parse_from_rfc3339(&text).ok()?;
-    Some(start.with_timezone(&Utc))
-}
-
-/// Write a whole file or nothing, so the tick never reads half of one.
-fn write(path: &Path, text: &str) -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
-    fs::create_dir_all(path.parent().expect("inside the root")).map_err(failed)?;
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, text).map_err(failed)?;
-    replace(&temp, path)
-}
-
-/// Read the waiting events and their transcripts. Changes nothing.
-pub fn read(root: &Path) -> Intake {
-    let mut intake = Intake::default();
-    for entry in fs::read_dir(root.join("codex").join("events"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "json") {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue; // Read again on the next tick.
-        };
-        match serde_json::from_str::<Event>(&text) {
-            Ok(mut event) => {
-                // A quick request can end before its background start hook ran.
-                let start = root.join("codex").join("start").join(&event.id);
-                if event.started.is_none() {
-                    event.started = recorded_start(&start);
-                    intake.files.push(start);
-                }
-                intake.findings.extend(find(event));
-            }
-            Err(e) => intake.report.push(format!("codex event dropped: {e}")),
-        }
-        intake.files.push(path);
-    }
-    // By id too, so that folder order never matters.
-    intake
-        .findings
-        .sort_by(|a, b| (a.event.ended, &a.event.id).cmp(&(b.event.ended, &b.event.id)));
-    intake
-}
-
-/// `None` unless the session's transcript says it uses the built-in OpenAI
-/// provider: another provider can send the same error about its own quota.
-fn find(event: Event) -> Option<Finding> {
-    let path = event.transcript.as_deref()?;
-    let meta = claude::first_line(path)?;
-    let meta = &meta["payload"];
-    if meta["model_provider"] != "openai" {
-        return None;
-    }
-    // Hashed: the ledger has no use for the account id itself.
-    let account = meta["creator_account_id"].as_str().map(|id| {
-        let hash = Sha256::digest(id.as_bytes());
-        hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
-    });
-    let lines = claude::tail_lines(path);
-    let limit = match &event.error {
-        Some(e) => limit_name(&lines, reset_time(e, event.ended), event.ended),
-        None => "",
-    };
-    let has_room = event.started.is_some_and(|s| has_room(&lines, s));
-    Some(Finding {
-        event,
-        account,
-        limit,
-        has_room,
-    })
-}
-
-/// Whether a rate-limit reading made after `since` shows room in every window
-/// of the account's own limit (`codex`; single models have other ids).
-fn has_room(lines: &[Value], since: DateTime<Utc>) -> bool {
-    lines.iter().rev().any(|line| {
-        let limits = &line["payload"]["rate_limits"];
-        let after = line["timestamp"]
-            .as_str()
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .is_some_and(|t| t > since);
-        let used = |w: &str| limits[w]["used_percent"].as_f64();
-        after
-            && limits["limit_id"] == "codex"
-            && used("primary").is_some_and(|p| p < 100.0)
-            && used("secondary").is_none_or(|p| p < 100.0)
-    })
-}
-
-/// Fold the events into the ledger. Safe to repeat: an event read twice (a
-/// crash before `settle`, or two ticks at once) changes nothing.
+/// Fold what was read into the ledger.
 pub fn apply(ledger: &mut Ledger, config: &Config, intake: &Intake, now: DateTime<Utc>) {
-    for f in &intake.findings {
-        match &f.event.error {
-            Some(error) => refused(ledger, config, f, error, now),
-            None => completed(ledger, config, f, now),
-        }
-    }
-}
-
-/// Once the ledger is saved: drop the events it holds, and the `outage`
-/// marker when no outage is open.
-pub fn settle(root: &Path, intake: &Intake, outage_open: bool) {
-    let dir = root.join("codex");
-    for file in &intake.files {
-        let _ = fs::remove_file(file);
-    }
-    let waiting = fs::read_dir(dir.join("events")).is_ok_and(|mut d| d.next().is_some());
-    if !outage_open && !waiting {
-        let _ = fs::remove_file(dir.join("outage"));
-    }
-    for entry in fs::read_dir(dir.join("start"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let age = entry.metadata().and_then(|m| m.modified()).ok();
-        if age
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|a| a > DEAD_START)
-        {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// The quota a finding speaks for: the same home and no other account, one
-/// with an open outage first.
-fn quota_of(ledger: &Ledger, f: &Finding) -> Option<usize> {
-    let same = |q: &Quota| {
-        q.home == f.event.codex_home
-            && (q.account == f.account || q.account.is_none() || f.account.is_none())
-    };
-    let mine = || (0..ledger.codex.len()).filter(|&i| same(&ledger.codex[i]));
-    mine()
-        .find(|&i| ledger.codex[i].outage.is_some())
-        .or_else(|| mine().next())
-}
-
-fn refused(ledger: &mut Ledger, config: &Config, f: &Finding, error: &str, now: DateTime<Utc>) {
-    let e = &f.event;
-    let at = quota_of(ledger, f).unwrap_or_else(|| {
-        ledger.codex.push(Quota {
-            home: e.codex_home.clone(),
-            ..Quota::default()
-        });
-        ledger.codex.len() - 1
-    });
-    let quota = &mut ledger.codex[at];
-    if quota.account.is_none() {
-        quota.account = f.account.clone();
-    }
-    // Older than the proof that Codex works, or seen before.
-    if quota
-        .usable_at
-        .is_some_and(|u| e.started.unwrap_or(e.ended) <= u)
-        || quota.refused.contains(&e.id)
-    {
+    if intake.since.is_none() {
         return;
     }
-    quota.refused.push(e.id.clone());
-    if quota.refused.len() > REMEMBERED {
-        quota.refused.remove(0);
+    ledger.codex_usage.since = intake.since;
+    ledger.codex_usage.logs = intake.logs.clone();
+    for e in &intake.events {
+        match &e.result {
+            Outcome::Refused(error) => refused(ledger, config, e, error, now),
+            Outcome::Completed => completed(ledger, config, e, now),
+        }
     }
-    let first = quota.outage.is_none();
+}
+
+/// The quota with a window of this reading: same length, same reset time.
+fn quota_sharing(quotas: &[Quota], windows: &[Window]) -> Option<usize> {
+    quotas.iter().position(|q| {
+        q.windows.iter().any(|a| {
+            windows.iter().any(|b| {
+                a.minutes == b.minutes && (a.resets_at - b.resets_at).abs() <= SAME_WINDOW_SEC
+            })
+        })
+    })
+}
+
+/// The quota a completed request drew on, by its own reading, else the
+/// account's when that is surely in use. `None` leaves everything as it is.
+fn quota_read(quotas: &mut Vec<Quota>, e: &Event) -> Option<usize> {
+    quota_sharing(quotas, &e.windows)
+        .or_else(|| e.account_in_use.then(|| quota_named(quotas, &e.account)))
+}
+
+/// The quota a refusal is about, by its reset time. Without a match the
+/// session's account has to do: a refusal is always told.
+fn quota_refused(quotas: &mut Vec<Quota>, e: &Event, reset: Option<DateTime<Utc>>) -> usize {
+    if e.account_in_use {
+        return quota_named(quotas, &e.account);
+    }
+    let known = |q: &Quota| {
+        reset.is_some_and(|r| {
+            q.windows.iter().any(|w| resets_with(w, r))
+                || q.outage.as_ref().is_some_and(|o| o.resets_at == reset)
+        })
+    };
+    let known = quotas.iter().position(known);
+    known.unwrap_or_else(|| quota_named(quotas, &e.account))
+}
+
+fn quota_named(quotas: &mut Vec<Quota>, account: &str) -> usize {
+    let at = quotas.iter().position(|q| q.account == account);
+    at.unwrap_or_else(|| {
+        quotas.push(Quota {
+            account: account.into(),
+            ..Quota::default()
+        });
+        quotas.len() - 1
+    })
+}
+
+fn refused(ledger: &mut Ledger, config: &Config, e: &Event, error: &str, now: DateTime<Utc>) {
+    let reset = reset_time(error, e.at);
+    let at = quota_refused(&mut ledger.codex_usage.quotas, e, reset);
+    let quota = &mut ledger.codex_usage.quotas[at];
+    let known = quota.last_refusal.max(quota.usable_at);
+    if known.is_some_and(|k| e.at <= k) {
+        return;
+    }
+    quota.last_refusal = Some(e.at);
+    // The refused session's last reading is of this quota if it has the reset.
+    if reset.is_some_and(|r| e.windows.iter().any(|w| resets_with(w, r))) {
+        quota.windows = e.windows.clone();
+    }
+    // The refused window has since reset, and a later one is used up: Codex
+    // worked in between, on another machine or unseen.
+    let another = |o: &Outage| {
+        o.resets_at
+            .is_some_and(|old| e.at > old && reset.is_some_and(|new| new > old))
+    };
+    let first = quota.outage.take_if(|o| another(o)).is_some() || quota.outage.is_none();
     let outage = quota.outage.get_or_insert_with(|| Outage {
-        since: e.ended,
-        last_failure: e.ended,
-        model: e.model.clone(),
-        resets_at: reset_time(error, e.ended),
+        since: e.at,
+        model: String::new(),
+        resets_at: None,
         paused: Vec::new(),
     });
-    if e.ended > outage.last_failure {
-        outage.last_failure = e.ended;
-        outage.model = e.model.clone();
-        outage.resets_at = reset_time(error, e.ended);
-    }
+    outage.model = e.model.clone();
+    outage.resets_at = reset;
     let folder = e.cwd.trim_end_matches(['/', '\\']);
     let folder = folder.rsplit(['/', '\\']).next().unwrap_or("");
     if !folder.is_empty() && !outage.paused.iter().any(|p| p == folder) {
         outage.paused.push(folder.into());
     }
-    let title = title(outage, f.limit, now);
+    let title = title(outage, limit_name(&quota.windows, reset, e.at), now);
     let (out, back) = keys(at);
     if first {
+        retire(ledger, &out, "that limit has reset", "; since reset", now);
         retire(ledger, &back, "Codex is out of usage again", "", now);
         open_urgent(ledger, config, &out, title, now);
     } else if let Some(l) = ledger.by_key(&out) {
@@ -411,27 +497,36 @@ fn refused(ledger: &mut Ledger, config: &Config, f: &Finding, error: &str, now: 
     }
 }
 
-/// A completed request ends the outage when it surely began after the last refusal
-/// ended, and drew on the same allowance: the refused model, or any model
-/// whose session then shows room in the account's limit. The reset time alone
-/// proves nothing.
-fn completed(ledger: &mut Ledger, config: &Config, f: &Finding, now: DateTime<Utc>) {
-    let e = &f.event;
-    let Some(at) = quota_of(ledger, f) else {
+/// A completed request ends its quota's outage in two cases only:
+/// - its turn began after the last refusal, on the refused model; or
+/// - its own reading shows new windows with room, all past the refused reset.
+///
+/// A request already running at the refusal is in neither.
+fn completed(ledger: &mut Ledger, config: &Config, e: &Event, now: DateTime<Utc>) {
+    let Some(at) = quota_read(&mut ledger.codex_usage.quotas, e) else {
         return;
     };
-    let quota = &mut ledger.codex[at];
-    let began = e
-        .started
-        .map(|s| s - Duration::seconds(START_DELAY_SEC as i64));
-    let Some(outage) = quota.outage.take_if(|o| {
-        began.is_some_and(|b| b > o.last_failure) && (e.model == o.model || f.has_room)
-    }) else {
+    let quota = &mut ledger.codex_usage.quotas[at];
+    quota.windows = e.windows.clone();
+    let refusal = quota.last_refusal;
+    let began_after = refusal.is_some_and(|r| e.turn_started > r);
+    let ended_after = refusal.is_some_and(|r| e.at > r);
+    let new_windows = |o: &Outage| {
+        o.resets_at.is_some_and(|r| {
+            e.windows.iter().all(|w| {
+                w.used_percent < 100.0 && w.resets_at > r.timestamp() + 60 + SAME_WINDOW_SEC
+            })
+        })
+    };
+    let Some(outage) = quota
+        .outage
+        .take_if(|o| (began_after && e.model == o.model) || (ended_after && new_windows(o)))
+    else {
         return;
     };
-    quota.usable_at = e.started;
+    quota.usable_at = Some(if began_after { e.turn_started } else { e.at });
     let (out, back) = keys(at);
-    let over = format!("; over by {}", clock(e.ended, now));
+    let over = format!("; over by {}", clock(e.at, now));
     retire(ledger, &out, "a Codex request worked again", &over, now);
     let title = format!(
         "Codex is usable again (was out of usage since {})",
@@ -492,38 +587,6 @@ fn open_urgent(ledger: &mut Ledger, config: &Config, key: &str, title: String, n
     ledger.loops.push(l);
 }
 
-/// How late a background `PreModelRequest` hook may record the start: Codex
-/// stops the hook after this long.
-const START_DELAY_SEC: u64 = 5;
-
-/// The hook entries `setup --codex` installs. Codex waits for the second one,
-/// because it stops background hooks when it exits, and `codex exec` exits
-/// right after a refusal.
-pub const HOOKS: &[Hook] = &[
-    Hook {
-        event: "PreModelRequest",
-        matcher: None,
-        verb: "codex",
-        timeout: START_DELAY_SEC,
-        background: true,
-    },
-    Hook {
-        event: "PostModelRequest",
-        matcher: None,
-        verb: "codex",
-        timeout: 5,
-        background: false,
-    },
-];
-
-/// `CODEX_HOME`, else `~/.codex`.
-pub fn home() -> Option<PathBuf> {
-    let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-    set("CODEX_HOME").map(PathBuf::from).or_else(|| {
-        let home = set("USERPROFILE").or_else(|| set("HOME"))?;
-        Some(PathBuf::from(home).join(".codex"))
-    })
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,26 +595,12 @@ mod tests {
     use crate::ledger::Store;
     use crate::tools;
     use serde_json::json;
+    use std::io::Write;
 
-    const OTHER: [&str; 6] = [
-        "Selected model is at capacity. Please try a different model.",
-        "exceeded retry limit, last status: 429 Too Many Requests",
-        "stream disconnected before completion: usage limit",
-        "Quota exceeded. Check your plan and billing details.",
-        "You\u{2019}ve hit your usage limit for Some-Model. Switch to another model now, or try again later.",
-        "unexpected status 401 Unauthorized",
-    ];
     const NO_RESET: &str = "You\u{2019}ve hit your usage limit. Try again later.";
     const OUT: &str = "Codex is out of usage";
     const BACK: &str = "Codex is usable again";
-
-    fn config() -> Config {
-        Config {
-            user: "pat".into(),
-            main_agent: "main".into(),
-            ..Config::default()
-        }
-    }
+    const WEEK: i64 = 3 * 24 * 60;
 
     /// Codex's own wording for a reset at `reset`.
     fn limit_error(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -569,50 +618,124 @@ mod tests {
         t("2026-12-21T02:00:00Z") + Duration::minutes(n)
     }
 
-    /// Codex requests against one attention root.
+    fn sec(n: i64) -> DateTime<Utc> {
+        min(0) + Duration::seconds(n)
+    }
+
+    /// A Codex home with session logs, and an attention root that reads it.
     struct Sim {
         store: Store,
-        home: PathBuf,
-        transcript: String,
-        model: &'static str,
-        cwd: &'static str,
+        config: Config,
+        logs: std::cell::Cell<u32>,
+    }
+
+    /// One session log, written the way Codex writes it.
+    struct Log(PathBuf);
+
+    impl Log {
+        fn line(&self, at: DateTime<Utc>, kind: &str, payload: Value) {
+            let mut log = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.0)
+                .unwrap();
+            let line = json!({ "timestamp": at.to_rfc3339(), "type": kind, "payload": payload });
+            writeln!(log, "{line}").unwrap();
+        }
+
+        fn turn(&self, at: DateTime<Utc>, model: &str) {
+            let started =
+                json!({ "type": "task_started", "turn_id": "t", "started_at": at.timestamp() });
+            self.line(at, "event_msg", started);
+            self.line(
+                at,
+                "turn_context",
+                json!({ "model": model, "cwd": "/w/alpha" }),
+            );
+        }
+
+        fn reading(&self, at: DateTime<Utc>, id: &str, five: (i64, f64), week: (i64, f64)) {
+            let window = |minutes: i64, (reset, used): (i64, f64)| {
+                json!({ "window_minutes": minutes, "used_percent": used,
+                    "resets_at": min(reset).timestamp() + 44 })
+            };
+            self.line(
+                at,
+                "event_msg",
+                json!({ "type": "token_count", "rate_limits": { "limit_id": id,
+                    "primary": window(300, five), "secondary": window(10080, week) } }),
+            );
+        }
+
+        /// A completed request and its reading; resets are in minutes.
+        fn done(&self, at: DateTime<Utc>, model: &str, five: (i64, f64), week: (i64, f64)) {
+            let record = json!({ "response_id": "r", "turn_id": "t", "model": model });
+            self.line(at, "token_usage_record", record);
+            self.reading(at, "codex", five, week);
+        }
+
+        fn failed(&self, at: DateTime<Utc>, info: &str, message: &str) {
+            // Codex repeats a reading without windows before the failed turn ends.
+            let none = json!({ "type": "token_count", "rate_limits": {
+                "limit_id": "premium", "primary": null, "secondary": null } });
+            self.line(at, "event_msg", none);
+            self.line(
+                at,
+                "event_msg",
+                json!({ "type": "task_complete", "turn_id": "t", "completed_at": at.timestamp(),
+                    "error": { "message": message, "codex_error_info": info } }),
+            );
+        }
+
+        fn refused(&self, at: DateTime<Utc>, reset: i64) {
+            self.failed(at, "usage_limit_exceeded", &limit_error(min(reset), at));
+        }
     }
 
     impl Sim {
         fn new() -> Sim {
-            let store = Store::new(temp_root("codex"));
-            let transcript = session(store.root(), "a", "openai", Some("acct-1"));
-            Sim {
-                store,
-                home: "/home/pat/.codex".into(),
-                transcript,
-                model: "m1",
-                cwd: "/w/alpha",
-            }
+            let root = temp_root("codex");
+            let home = root.join("codex-home");
+            fs::create_dir_all(home.join("sessions")).unwrap();
+            let sim = Sim {
+                store: Store::new(root),
+                config: Config {
+                    user: "pat".into(),
+                    main_agent: "main".into(),
+                    codex_homes: vec![home],
+                    ..Config::default()
+                },
+                logs: 0.into(),
+            };
+            sim.tick(min(-60));
+            sim
         }
 
-        fn hook(&self, event: &str, id: &str, status: &str, error: Option<&str>, at: i64) {
-            let input = json!({ "hook_event_name": event, "request_id": id, "attempt_number": 1,
-                "status": status, "error": error, "model": self.model, "cwd": self.cwd,
-                "transcript_path": self.transcript });
-            on_hook(self.store.root(), &self.home, &input, min(at)).unwrap();
+        fn session(&self, account: Option<&str>, provider: &str) -> Log {
+            self.logs.set(self.logs.get() + 1);
+            let dir = self.config.codex_homes[0].join("sessions/2026/12/21");
+            fs::create_dir_all(&dir).unwrap();
+            let log = Log(dir.join(format!("rollout-{}.jsonl", self.logs.get())));
+            let meta = json!({ "model_provider": provider, "creator_account_id": account, "cwd": "/w/alpha" });
+            log.line(min(-60), "session_meta", meta);
+            log
         }
 
-        fn start(&self, id: &str, at: i64) {
-            self.hook("PreModelRequest", id, "", None, at);
+        /// A fresh `codex exec` that is refused.
+        fn exec_refused(&self, at: DateTime<Utc>, reset: i64) {
+            let log = self.session(Some("acct-1"), "openai");
+            log.turn(at - Duration::seconds(2), "m1");
+            log.refused(at, reset);
         }
 
-        fn refuse(&self, id: &str, at: i64) {
-            let error = limit_error(min(120), min(at));
-            self.hook("PostModelRequest", id, "failed", Some(&error), at);
+        /// A fresh `codex exec` that works.
+        fn exec_done(&self, start: DateTime<Utc>, end: DateTime<Utc>, five: (i64, f64)) {
+            let log = self.session(Some("acct-1"), "openai");
+            log.turn(start, "m1");
+            log.done(end, "m1", five, (WEEK, 50.0));
         }
 
-        fn complete(&self, id: &str, at: i64) {
-            self.hook("PostModelRequest", id, "completed", None, at);
-        }
-
-        /// One tick with this sender result; the messages it sent.
-        fn tick_with(&self, at: i64, result: Result<(), String>) -> Vec<String> {
+        fn tick_with(&self, now: DateTime<Utc>, result: Result<(), String>) -> Vec<String> {
             let mut sent = Vec::new();
             let mut send = |to: &str, _: Option<&str>, text: &str| {
                 assert_eq!(to, "main");
@@ -620,30 +743,28 @@ mod tests {
                 result.clone()
             };
             let mut orca = |_: &[&str]| Err("no orca".to_string());
-            let c = config();
-            engine::tick(&self.store, &c, &mut orca, &mut send, min(at), false).unwrap();
+            engine::tick(&self.store, &self.config, &mut orca, &mut send, now, false).unwrap();
             sent
         }
 
-        fn tick(&self, at: i64) -> Vec<String> {
-            self.tick_with(at, Ok(()))
+        fn tick(&self, now: DateTime<Utc>) -> Vec<String> {
+            self.tick_with(now, Ok(()))
         }
 
-        fn out(&self) -> bool {
-            let ledger = self.store.read().unwrap();
-            ledger.codex.iter().any(|q| q.outage.is_some())
+        fn outages(&self) -> usize {
+            let usage = self.store.read().unwrap().codex_usage;
+            usage.quotas.iter().filter(|q| q.outage.is_some()).count()
         }
 
-        fn titles(&self) -> Vec<String> {
-            let ledger = self.store.read().unwrap();
-            ledger.loops.iter().map(|l| l.title.clone()).collect()
+        fn loops(&self) -> usize {
+            self.store.read().unwrap().loops.len()
         }
 
         fn report(&self) -> String {
             let args = json!({});
             tools::call(
                 &self.store,
-                &config(),
+                &self.config,
                 "new_since_last_report",
                 &args,
                 min(999),
@@ -652,312 +773,307 @@ mod tests {
         }
     }
 
-    fn session(dir: &Path, name: &str, provider: &str, account: Option<&str>) -> String {
-        let path = dir.join(format!("{name}.jsonl"));
-        let meta = json!({ "type": "session_meta",
-            "payload": { "model_provider": provider, "creator_account_id": account } });
-        fs::write(&path, format!("{meta}\n")).unwrap();
-        path.to_str().unwrap().into()
-    }
-
-    fn reading(path: &str, at: i64, limit_id: &str, used: f64) {
-        let line = json!({ "timestamp": min(at).to_rfc3339(), "payload": { "type": "token_count",
-            "rate_limits": { "limit_id": limit_id, "secondary": null, "primary": {
-                "used_percent": used, "window_minutes": 300, "resets_at": min(120).timestamp() } } } });
-        let text = fs::read_to_string(path).unwrap();
-        fs::write(path, format!("{text}{line}\n")).unwrap();
-    }
-
     #[test]
     fn one_alert_per_outage_and_one_recovery_line() {
-        let mut s = Sim::new();
-        s.refuse("r1", 0);
-        s.cwd = "C:\\w\\beta";
-        s.refuse("r2", 0);
-        let sent = s.tick(0);
+        let s = Sim::new();
+        // One session runs into the limit; its own reading names it.
+        let log = s.session(Some("acct-1"), "openai");
+        log.turn(min(-10), "m1");
+        log.done(min(-1), "m1", (120, 100.0), (WEEK, 50.0));
+        log.refused(min(0), 120);
+        let sent = s.tick(min(0));
         assert_eq!(sent.len(), 1);
         assert!(sent[0].starts_with("Attention URGENT: 1 item(s)"));
         let line = format!(
-            "{OUT}: probably the 5-hour limit, resets {}; paused: alpha, beta",
+            "{OUT}: 5-hour limit, resets {}; paused: alpha",
             clock(min(120), min(0))
         );
         assert!(sent[0].contains(&line), "{}", sent[0]);
         // The main agent tells the user and closes the item; still one outage.
         let id = s.store.read().unwrap().loops[0].id.clone();
         let args = json!({ "id": id, "evidence": "told the user" });
-        tools::call(&s.store, &config(), "close_loop", &args, min(1)).unwrap();
+        tools::call(&s.store, &s.config, "close_loop", &args, min(1)).unwrap();
         for n in 2..10 {
-            s.refuse(&format!("again{n}"), n);
-            assert!(s.tick(n).is_empty());
+            s.exec_refused(min(n), 120);
+            assert!(s.tick(min(n)).is_empty());
         }
-        s.start("ok1", 121);
-        s.complete("ok1", 122);
-        s.start("ok2", 122);
-        s.complete("ok2", 123);
-        let sent = s.tick(123);
+        s.exec_done(min(121), min(122), (421, 1.0));
+        s.exec_done(min(122), min(123), (421, 1.0));
+        let sent = s.tick(min(123));
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("1 item(s)") && sent[0].contains(BACK));
-        assert!(s.tick(200).is_empty());
-        // A later limit is a new outage. Nothing is left behind once it ends.
-        s.refuse("r3", 300);
-        assert_eq!(s.tick(300).len(), 1);
-        s.start("ok3", 301);
-        s.complete("ok3", 302);
-        assert_eq!(s.tick(302).len(), 1);
-        assert_eq!(s.titles().len(), 4);
-        let dir = s.store.root().join("codex");
-        assert!(!dir.join("outage").exists());
-        assert_eq!(fs::read_dir(dir.join("events")).unwrap().count(), 0);
-        assert_eq!(fs::read_dir(dir.join("start")).unwrap().count(), 0);
+        assert!(s.tick(min(200)).is_empty());
+        s.exec_refused(min(300), 421);
+        assert_eq!(s.tick(min(300)).len(), 1, "a new outage");
+        assert_eq!(s.loops(), 3);
     }
 
     #[test]
-    fn other_errors_and_events_record_nothing() {
+    fn other_errors_are_no_outage() {
         let s = Sim::new();
-        for (n, error) in OTHER.iter().enumerate() {
-            s.hook(
-                "PostModelRequest",
-                &format!("o{n}"),
-                "failed",
-                Some(error),
-                0,
-            );
+        for (info, message) in [
+            ("server_overloaded", "Selected model is at capacity. Please try a different model."),
+            ("other", "You\u{2019}ve hit your usage limit. Try again later."),
+            ("usage_limit_exceeded", "Quota exceeded. Check your plan and billing details."),
+            ("usage_limit_exceeded", "You\u{2019}ve hit your usage limit for Some-Model. Switch to another model now, or try again later."),
+            ("response_too_many_failed_attempts", "exceeded retry limit, last status: 429 Too Many Requests"),
+        ] {
+            let log = s.session(Some("acct-1"), "openai");
+            log.turn(sec(0), "m1");
+            log.failed(sec(1), info, message);
         }
-        s.complete("fine", 0);
-        s.hook("PostModelRequest", "c", "cancelled", None, 0);
-        s.hook("Stop", "s", "failed", Some(NO_RESET), 0);
-        assert!(!s.store.root().join("codex").join("events").exists());
-        assert!(s.tick(0).is_empty() && s.titles().is_empty());
+        // Another provider's quota, and words in a conversation.
+        let log = s.session(None, "gateway");
+        log.turn(sec(0), "m1");
+        log.refused(sec(1), 120);
+        let log = s.session(Some("acct-1"), "openai");
+        log.turn(sec(0), "m1");
+        let said = format!("task_complete usage_limit_exceeded {NO_RESET}");
+        log.line(
+            sec(1),
+            "response_item",
+            json!({ "type": "message", "text": said }),
+        );
+        assert!(s.tick(sec(2)).is_empty());
+        assert_eq!((s.outages(), s.loops()), (0, 0));
     }
 
     #[test]
-    fn a_held_ledger_lock_neither_delays_the_hook_nor_loses_the_event() {
+    fn a_success_right_after_the_refusal_ends_the_outage() {
         let s = Sim::new();
-        fs::write(s.store.root().join("loops.lock"), "").unwrap();
-        let began = std::time::Instant::now();
-        s.start("r1", 0);
-        s.refuse("r1", 0);
-        s.start("ok1", 1);
-        s.complete("ok1", 2);
-        assert!(began.elapsed() < StdDuration::from_secs(1));
-        fs::remove_file(s.store.root().join("loops.lock")).unwrap();
-        let sent = s.tick(3);
-        assert!(sent[0].contains(OUT) && sent[0].contains(BACK));
+        s.exec_refused(sec(0), 120);
+        assert_eq!(s.tick(sec(0)).len(), 1);
+        // One second later, in the same quota windows (credits were bought).
+        s.exec_done(sec(1), sec(3), (120, 100.0));
+        assert!(s.tick(sec(3))[0].contains(BACK));
+        assert_eq!(s.outages(), 0);
     }
 
     #[test]
-    fn a_request_already_running_at_the_refusal_never_ends_the_outage() {
-        let mut s = Sim::new();
-        s.start("old", -5);
-        s.start("old-other", -5);
-        s.start("r1", 0);
-        s.refuse("r1", 0);
-        s.tick(0);
-        // Not even after the reset, and not on another model.
-        s.complete("old", 122);
-        s.model = "m2";
-        reading(&s.transcript, 121, "other", 1.0);
-        s.complete("old-other", 122);
-        // Nor does one whose start was never seen.
-        s.complete("unseen", 123);
-        assert!(s.tick(123).is_empty() && s.out());
-        s.refuse("r2", 124);
-        assert!(s.tick(124).is_empty(), "still the same outage");
-        assert_eq!(s.titles().len(), 1);
-    }
-
-    #[test]
-    fn a_start_recorded_right_after_a_refusal_proves_nothing() {
-        // The background hook may have recorded a request begun before it.
+    fn a_request_running_at_the_refusal_never_ends_the_outage() {
         let s = Sim::new();
-        s.refuse("r1", 0);
-        let after = |sec| min(0) + Duration::seconds(sec);
-        for (id, sec, ends) in [("near", 5, false), ("clear", 6, true)] {
-            let input = json!({ "hook_event_name": "PreModelRequest", "request_id": id, "attempt_number": 1 });
-            on_hook(s.store.root(), &s.home, &input, after(sec)).unwrap();
-            s.complete(id, 1);
-            s.tick(1);
-            assert_eq!(!s.out(), ends, "{id}");
-        }
+        let running = s.session(Some("acct-1"), "openai");
+        running.turn(min(-5), "m1");
+        s.exec_refused(min(0), 120);
+        s.tick(min(0));
+        // Same windows, even with room, and even after the reset time.
+        running.done(min(1), "m1", (120, 99.0), (WEEK, 50.0));
+        running.done(min(122), "m1", (120, 99.0), (WEEK, 50.0));
+        assert!(s.tick(min(122)).is_empty());
+        assert_eq!(s.outages(), 1);
+        // The same turn's next request reads new windows: that is proof.
+        running.done(min(123), "m1", (421, 1.0), (WEEK, 50.0));
+        assert!(s.tick(min(123))[0].contains(BACK));
     }
 
     #[test]
-    fn a_start_recorded_after_the_request_ended_still_counts() {
+    fn a_reading_counts_only_for_the_request_it_belongs_to() {
         let s = Sim::new();
-        s.refuse("r1", 0);
-        s.complete("quick", 1);
-        s.start("quick", 1);
-        assert!(s.tick(1)[0].contains(BACK) && !s.out());
-        let starts = s.store.root().join("codex").join("start");
-        assert_eq!(fs::read_dir(starts).unwrap().count(), 0);
+        let running = s.session(Some("acct-1"), "openai");
+        running.turn(min(-5), "m2");
+        s.exec_refused(min(0), 120);
+        running.done(min(1), "m2", (120, 99.0), (WEEK, 50.0));
+        // A later reading without a completed request proves nothing.
+        running.reading(min(130), "codex", (421, 1.0), (WEEK, 50.0));
+        s.tick(min(130));
+        assert_eq!(s.outages(), 1);
+        // Nor does another allowance's reading, or one with a window used up.
+        let other = s.session(Some("acct-1"), "openai");
+        other.turn(min(131), "m1");
+        other.line(min(132), "token_usage_record", json!({ "model": "m1" }));
+        other.reading(min(132), "reserve", (421, 1.0), (WEEK, 1.0));
+        running.done(min(133), "m2", (421, 100.0), (WEEK, 50.0));
+        s.tick(min(133));
+        assert_eq!(s.outages(), 1);
+        running.done(min(134), "m2", (421, 1.0), (WEEK, 50.0));
+        s.tick(min(134));
+        assert_eq!(s.outages(), 0);
     }
 
     #[test]
-    fn builds_without_request_ids_lose_no_event() {
+    fn a_weekly_outage_outlasts_new_five_hour_windows() {
         let s = Sim::new();
-        let hook = |event: &str, turn: &str, status: &str, error: Option<&str>, at: i64| {
-            let input = json!({ "hook_event_name": event, "session_id": "s", "turn_id": turn,
-                "status": status, "error": error, "model": "m1", "cwd": "/w/alpha",
-                "transcript_path": s.transcript });
-            on_hook(s.store.root(), &s.home, &input, min(at)).unwrap();
-        };
-        // The same turn is refused, then works, before any tick.
-        hook("PreModelRequest", "t1", "", None, 0);
-        hook("PostModelRequest", "t1", "failed", Some(NO_RESET), 1);
-        hook("PreModelRequest", "t1", "", None, 2);
-        hook("PostModelRequest", "t1", "completed", None, 3);
-        let sent = s.tick(4);
-        assert!(sent[0].contains(OUT) && sent[0].contains(BACK));
+        let running = s.session(Some("acct-1"), "openai");
+        running.turn(min(-5), "m2");
+        running.done(min(-1), "m2", (120, 5.0), (WEEK, 100.0));
+        s.exec_refused(min(0), WEEK);
+        assert!(s.tick(min(0))[0].contains("weekly limit"));
+        running.done(min(130), "m2", (421, 1.0), (WEEK, 99.0));
+        s.tick(min(130));
+        assert_eq!(s.outages(), 1);
     }
 
     #[test]
-    fn a_fresh_request_ends_the_outage_without_a_reset_time() {
-        // Same session and turn as the refusal: only the request is new.
+    fn accounts_are_kept_apart_and_an_unproven_one_changes_nothing() {
         let s = Sim::new();
-        s.hook("PostModelRequest", "r1", "failed", Some(NO_RESET), 0);
-        s.tick(0);
-        s.start("ok1", 1);
-        s.complete("ok1", 2);
-        assert!(s.tick(2)[0].contains(BACK) && !s.out());
+        s.exec_done(min(-9), min(-8), (120, 90.0));
+        s.exec_refused(min(0), 120);
+        assert_eq!(s.tick(min(0)).len(), 1);
+        // Another account works: first turn, other windows.
+        let other = s.session(Some("acct-2"), "openai");
+        other.turn(min(1), "m1");
+        other.done(min(2), "m1", (200, 1.0), (WEEK + 500, 1.0));
+        // A session of the refused account, resumed under a third login.
+        let resumed = s.session(Some("acct-1"), "openai");
+        resumed.turn(min(-30), "m1");
+        resumed.turn(min(1), "m1");
+        resumed.done(min(2), "m1", (222, 1.0), (WEEK + 900, 1.0));
+        // No account, and windows nobody knows.
+        let unknown = s.session(None, "openai");
+        unknown.turn(min(1), "m1");
+        unknown.done(min(2), "m1", (233, 1.0), (WEEK + 700, 1.0));
+        assert!(s.tick(min(2)).is_empty());
+        assert_eq!(s.outages(), 1);
+        // The other account runs out too: its own outage, its own alert.
+        other.turn(min(3), "m1");
+        other.refused(min(4), 200);
+        assert_eq!(s.tick(min(4)).len(), 1);
+        assert_eq!(s.outages(), 2);
+        // A resumed session that reads the refused account's windows is proof,
+        // and one refused with its reset time joins its outage.
+        resumed.turn(min(5), "m1");
+        resumed.refused(min(6), 120);
+        assert!(s.tick(min(6)).is_empty());
+        resumed.turn(min(7), "m1");
+        resumed.done(min(8), "m1", (120, 100.0), (WEEK, 60.0));
+        assert!(s.tick(min(8))[0].contains(BACK));
+        assert_eq!(s.outages(), 1);
     }
 
     #[test]
-    fn interleaved_and_late_events_are_ordered_by_their_own_times() {
+    fn one_long_session_alone_sees_its_outage_end() {
         let s = Sim::new();
-        s.refuse("r1", 0);
-        s.tick(0);
-        // Began after the first refusal, but a later refusal ended meanwhile.
-        s.start("mid", 1);
-        s.refuse("r2", 5);
-        s.complete("mid", 9);
-        s.tick(9);
-        assert!(s.out());
-        s.start("late", 9);
-        s.start("ok1", 10);
-        s.complete("ok1", 11);
-        assert!(s.tick(11)[0].contains(BACK));
-        // A refusal that began before the proof, and a replayed one.
-        s.refuse("late", 12);
-        s.refuse("r2", 13);
-        assert!(s.tick(13).is_empty() && !s.out());
-        // An older refusal does not move the outage back in time.
-        s.start("r3", 20);
-        s.refuse("r3", 30);
-        s.tick(30);
-        s.start("ok2", 25);
-        s.start("r4", 21);
-        s.refuse("r4", 22);
-        s.complete("ok2", 31);
-        s.tick(31);
-        assert!(s.out());
+        let log = s.session(Some("acct-1"), "openai");
+        log.turn(min(-30), "m1");
+        log.turn(min(-20), "m1");
+        log.done(min(-1), "m1", (120, 100.0), (WEEK, 50.0));
+        log.refused(min(0), 120);
+        assert_eq!(s.tick(min(0)).len(), 1);
+        log.turn(min(121), "m1");
+        log.done(min(122), "m1", (421, 1.0), (WEEK, 50.0));
+        assert!(s.tick(min(122))[0].contains(BACK));
     }
 
     #[test]
-    fn events_read_twice_change_nothing() {
+    fn a_limit_that_reset_unseen_and_ran_out_again_is_told_again() {
         let s = Sim::new();
-        s.refuse("r1", 0);
-        s.start("ok1", 1);
-        s.complete("ok1", 2);
-        let intake = read(s.store.root());
+        s.exec_refused(min(0), 120);
+        assert_eq!(s.tick(min(0)).len(), 1);
+        s.exec_refused(min(119), 120);
+        assert!(s.tick(min(119)).is_empty());
+        // Used up elsewhere: refused after the reset, until a later one.
+        s.exec_refused(min(400), 430);
+        let sent = s.tick(min(400));
+        assert!(sent[0].contains("1 item(s)") && sent[0].contains(OUT));
+        assert_eq!(s.outages(), 1);
+    }
+
+    #[test]
+    fn a_line_half_written_or_a_crash_loses_and_doubles_nothing() {
+        let s = Sim::new();
+        let log = s.session(Some("acct-1"), "openai");
+        log.turn(sec(0), "m1");
+        log.refused(sec(1), 120);
+        let whole = fs::read(&log.0).unwrap();
+        fs::write(&log.0, &whole[..whole.len() - 30]).unwrap();
+        assert!(s.tick(sec(2)).is_empty());
+        fs::write(&log.0, &whole).unwrap();
+        assert_eq!(s.tick(sec(3)).len(), 1);
+        assert!(s.tick(sec(4)).is_empty());
+        // Two ticks that read the same lines: the second changes nothing.
+        s.exec_done(sec(5), sec(6), (120, 100.0));
+        s.exec_refused(sec(9), 120);
+        let usage = s.store.read().unwrap().codex_usage;
+        let intake = read(&s.config, &usage, sec(10));
+        assert_eq!(intake.events.len(), 2);
         for _ in 0..2 {
             s.store
-                .with(|l| apply(l, &config(), &intake, min(3)))
+                .with(|l| apply(l, &s.config, &intake, sec(10)))
                 .unwrap();
         }
-        assert_eq!(s.titles().len(), 2);
-        assert!(!s.out());
+        assert_eq!((s.outages(), s.loops()), (1, 3));
+        // A log rewritten from the start is read again, and is old news.
+        fs::write(&log.0, &whole[..whole.len() - 30]).unwrap();
+        s.tick(sec(11));
+        fs::write(&log.0, &whole).unwrap();
+        s.tick(sec(12));
+        assert_eq!(s.loops(), 3);
     }
 
     #[test]
-    fn another_model_counts_only_with_room_in_the_account_limit() {
-        let mut s = Sim::new();
-        s.refuse("r1", 0);
-        s.model = "m2";
-        let try_with = |n: i64, limit_id: &str, used: f64| {
-            let id = format!("ok{n}");
-            s.start(&id, n);
-            reading(&s.transcript, n + 1, limit_id, used);
-            s.complete(&id, n + 1);
-            s.tick(n + 1);
-            s.out()
-        };
-        assert!(try_with(130, "reserve", 5.0), "its own allowance");
-        assert!(try_with(140, "codex", 100.0), "still used up");
-        assert!(!try_with(150, "codex", 3.0));
+    fn a_held_ledger_and_a_stopped_server_lose_nothing() {
+        // Codex only appends to its own log; nothing of ours runs then.
+        let s = Sim::new();
+        s.exec_refused(sec(0), 120);
+        s.exec_done(sec(10), sec(20), (120, 100.0));
+        s.exec_refused(sec(30), 120);
+        assert_eq!(s.loops(), 0);
+        let sent = s.tick(min(600));
+        assert_eq!(sent[0].matches(OUT).count(), 2);
+        assert_eq!(sent[0].matches(BACK).count(), 1);
     }
 
     #[test]
-    fn homes_accounts_and_providers_are_kept_apart() {
-        let mut s = Sim::new();
-        let root = s.store.root().to_path_buf();
-        // Another provider can send the same words about its own quota.
-        let mine = s.transcript.clone();
-        s.transcript = session(&root, "p", "gateway", None);
-        s.refuse("p1", 0);
-        assert!(s.tick(0).is_empty());
-        s.transcript = mine.clone();
-        s.refuse("r1", 1);
-        s.tick(1);
-        // Success elsewhere is no proof.
-        s.transcript = session(&root, "b", "openai", Some("acct-2"));
-        s.start("b1", 2);
-        s.complete("b1", 3);
-        s.transcript = session(&root, "g", "gateway", Some("acct-1"));
-        s.start("g1", 2);
-        s.complete("g1", 3);
-        s.transcript = mine.clone();
-        s.home = "/other/.codex".into();
-        s.start("h1", 2);
-        s.complete("h1", 3);
-        assert!(s.tick(3).is_empty() && s.out());
-        // The other home has an outage of its own.
-        s.refuse("h2", 4);
-        assert_eq!(s.tick(4).len(), 1);
-        // A session that does not name its account shares the home's outage.
-        s.home = "/home/pat/.codex".into();
-        s.transcript = session(&root, "n", "openai", None);
-        s.refuse("n1", 5);
-        assert!(s.tick(5).is_empty());
-        s.start("n2", 6);
-        s.complete("n2", 7);
-        assert!(s.tick(7)[0].contains(BACK));
-        assert!(s.out(), "the other home is still out");
+    fn history_and_copied_turns_are_old_news() {
+        let s = Sim::new();
+        // Before the first tick, and long untouched.
+        s.exec_refused(min(-90), 120);
+        assert!(s.tick(min(0)).is_empty());
+        // Copied into a new log: new line times over old payload times.
+        let log = s.session(Some("acct-1"), "openai");
+        let old = min(-900).timestamp();
+        let started = json!({ "type": "task_started", "started_at": old });
+        log.line(min(1), "event_msg", started);
+        let error = json!({ "message": NO_RESET, "codex_error_info": "usage_limit_exceeded" });
+        let done = json!({ "type": "task_complete", "completed_at": old, "error": error });
+        log.line(min(1), "event_msg", done);
+        assert!(s.tick(min(1)).is_empty());
+        assert_eq!(s.outages(), 0);
+        // Cursors of untouched logs are dropped once past the horizon.
+        assert!(!s.store.read().unwrap().codex_usage.logs.is_empty());
+        s.tick(Utc::now() + Duration::hours(HORIZON_HOURS + 1));
+        assert!(s.store.read().unwrap().codex_usage.logs.is_empty());
     }
 
     #[test]
     fn every_change_between_ticks_is_told() {
         let s = Sim::new();
-        s.refuse("r1", 0);
-        s.start("ok1", 1);
-        s.complete("ok1", 2);
-        s.start("r2", 3);
-        s.refuse("r2", 4);
+        s.exec_refused(min(0), 120);
+        s.exec_done(min(1), min(2), (120, 100.0));
+        s.exec_refused(min(4), 120);
         // The first send fails: all three stay for the report and the retry.
-        let lost = s.tick_with(5, Err("down".into()));
-        for told in [&lost[0], &s.report(), &s.tick(6)[0]] {
+        let lost = s.tick_with(min(5), Err("down".into()));
+        for told in [&lost[0], &s.report(), &s.tick(min(6))[0]] {
             assert_eq!(told.matches(OUT).count(), 2, "{told}");
             assert_eq!(told.matches(BACK).count(), 1, "{told}");
             assert!(told.contains("; over by"));
         }
-        assert!(s.tick(7).is_empty());
+        assert!(s.tick(min(7)).is_empty());
     }
 
     #[test]
     fn an_outage_whose_alert_failed_is_still_told_after_recovery() {
         let s = Sim::new();
-        s.refuse("r1", 0);
-        s.tick_with(0, Err("timed out".into()));
-        s.start("ok1", 1);
-        s.complete("ok1", 2);
-        let sent = s.tick(2);
+        s.exec_refused(min(0), 120);
+        s.tick_with(min(0), Err("timed out".into()));
+        s.exec_done(min(1), min(2), (120, 100.0));
+        let sent = s.tick(min(2));
         assert!(sent[0].contains("2 item(s)"), "{}", sent[0]);
         assert!(sent[0].contains(OUT) && sent[0].contains(BACK));
         // The failed send may have arrived, so the retry says so, once.
         let again = "Sent before without confirmation: skip it if you already handled att-1";
         assert!(sent[0].contains(again));
         assert_eq!(sent[0].matches("without confirmation").count(), 1);
-        // Delivered loops of a finished state close; the last one stays.
         assert!(s.report().contains(BACK));
+    }
+
+    #[test]
+    fn off_without_configured_homes() {
+        let mut s = Sim::new();
+        s.exec_refused(min(0), 120);
+        s.config.codex_homes.clear();
+        assert!(s.tick(min(1)).is_empty());
+        assert!(Config::from_json(r#"{"codex_homes": ["relative"]}"#).is_err());
     }
 
     #[test]
@@ -976,13 +1092,12 @@ mod tests {
         );
         let days = Some(now + Duration::days(4));
         assert_eq!(limit_name(&[], days, now), "weekly limit");
-        // The session's own reading settles it: here the weekly limit ends soon.
-        let lines = [
-            json!({ "payload": { "rate_limits": {
-                "primary": { "window_minutes": 300, "resets_at": now.timestamp() + 60 },
-                "secondary": { "window_minutes": 10080, "resets_at": soon.timestamp() + 44 } } } }),
-            json!({ "payload": { "rate_limits": { "primary": null, "secondary": null } } }),
-        ];
-        assert_eq!(limit_name(&lines, Some(soon), now), "weekly limit");
+        // A reading settles it: here the weekly limit ends soon.
+        let week = Window {
+            minutes: 10080,
+            resets_at: soon.timestamp() + 44,
+            used_percent: 100.0,
+        };
+        assert_eq!(limit_name(&[week], Some(soon), now), "weekly limit");
     }
 }

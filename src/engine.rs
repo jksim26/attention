@@ -150,7 +150,7 @@ pub struct Planned {
     pub text: String,
 }
 
-/// One pass: Codex events, Orca sensor, expectation checks, Claude sessions that moved on,
+/// One pass: Codex logs, Orca sensor, expectation checks, Claude sessions that moved on,
 /// digest, morning report, escalation.
 ///
 /// Sensors, triggers and checks run before the lock is taken. The ledger lock is held only to fold in sensor results and claim sends,
@@ -166,15 +166,14 @@ pub fn tick(
 ) -> Result<Vec<String>, String> {
     let found = orca::poll(orca_run);
     let (readings, digest_report) = digest::read_all(config);
-    let checks = expect::run_due(config, &store.read()?, now);
-    let codex_events = codex::read(store.root());
-    let mut codex_out = false;
-    let mut prepare = |ledger: &mut Ledger| {
+    let before = store.read()?;
+    let checks = expect::run_due(config, &before, now);
+    let codex_logs = codex::read(config, &before.codex_usage, now);
+    let prepare = |ledger: &mut Ledger| {
         let mut report = config.upgrade_warnings(ledger);
         report.extend(digest_report.iter().cloned());
-        report.extend(codex_events.report.iter().cloned());
-        codex::apply(ledger, config, &codex_events, now);
-        codex_out = ledger.codex.iter().any(|q| q.outage.is_some());
+        report.extend(codex_logs.report.iter().cloned());
+        codex::apply(ledger, config, &codex_logs, now);
         match &found {
             Ok(p) => report.extend(orca::apply(ledger, p, config, now)),
             Err(e) => report.push(format!("orca: {e} (nothing closed)")),
@@ -201,7 +200,6 @@ pub fn tick(
         return Ok(report);
     }
     let (planned, mut report) = store.with(prepare)?;
-    codex::settle(store.root(), &codex_events, codex_out);
     let results: Vec<Result<(), String>> = planned
         .iter()
         .map(|p| send(&p.to, p.session.as_deref(), &p.text))

@@ -2,7 +2,7 @@
 //! which installs them without touching anyone else's hooks.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
@@ -15,7 +15,7 @@ use crate::shell;
 const TAIL: u64 = 512 * 1024;
 
 /// The last `TAIL` bytes of a transcript, as JSON lines (first, cut line dropped).
-pub fn tail_lines(path: &str) -> Vec<Value> {
+fn tail_lines(path: &str) -> Vec<Value> {
     let Ok(mut f) = fs::File::open(path) else {
         return Vec::new();
     };
@@ -35,15 +35,6 @@ pub fn tail_lines(path: &str) -> Vec<Value> {
         .iter()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
-}
-
-/// The first line of a transcript.
-pub fn first_line(path: &str) -> Option<Value> {
-    let mut line = String::new();
-    BufReader::new(fs::File::open(path).ok()?)
-        .read_line(&mut line)
-        .ok()?;
-    serde_json::from_str(&line).ok()
 }
 
 /// Text of the last assistant entry that has any.
@@ -262,37 +253,32 @@ pub fn on_stop(
 }
 
 /// A hook entry `setup` installs; it runs `attention hook <verb>`.
-pub struct Hook {
-    pub event: &'static str,
-    pub matcher: Option<&'static str>,
-    pub verb: &'static str,
+struct Hook {
+    event: &'static str,
+    matcher: Option<&'static str>,
+    verb: &'static str,
     /// Seconds before the agent gives up on it.
-    pub timeout: u64,
-    /// The agent does not wait for it, and may stop it on exit.
-    pub background: bool,
+    timeout: u64,
 }
 
-pub const HOOKS: &[Hook] = &[
+const HOOKS: &[Hook] = &[
     Hook {
         event: "Notification",
         matcher: Some("permission_prompt"),
         verb: "notification",
         timeout: 5,
-        background: false,
     },
     Hook {
         event: "Notification",
         matcher: Some("idle_prompt"),
         verb: "notification",
         timeout: 5,
-        background: false,
     },
     Hook {
         event: "Stop",
         matcher: None,
         verb: "stop",
         timeout: 5,
-        background: false,
     },
 ];
 
@@ -312,12 +298,7 @@ fn is_ours(command: &str, verb: &str) -> bool {
 /// Add Attention's hooks to a settings value; idempotent. Returns what changed,
 /// or an error when the value is not laid out as hook settings are.
 /// `options` (such as ` --root DIR`) ends every command.
-pub fn install(
-    settings: &mut Value,
-    hooks: &[Hook],
-    exe: &str,
-    options: &str,
-) -> Result<Vec<String>, String> {
+pub fn install(settings: &mut Value, exe: &str, options: &str) -> Result<Vec<String>, String> {
     let mut changes = Vec::new();
     let all = settings
         .as_object_mut()
@@ -326,7 +307,7 @@ pub fn install(
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or("\"hooks\" is not an object")?;
-    for hook in hooks {
+    for hook in HOOKS {
         let (event, matcher) = (hook.event, hook.matcher);
         let command = format!("{exe} hook {}{options}", hook.verb);
         let groups = all
@@ -342,24 +323,26 @@ pub fn install(
                 .and_then(Value::as_array_mut)
                 .ok_or(format!("a hooks.{event} entry has no \"hooks\" list"))?;
             for h in entries.iter_mut().filter(|_| ours) {
-                let Some(c) = h["command"].as_str() else {
+                if !h["command"].as_str().is_some_and(|c| is_ours(c, hook.verb)) {
                     continue;
-                };
-                if is_ours(c, hook.verb) {
-                    found = true;
-                    if c != command {
-                        h["command"] = json!(command);
-                        changes.push(format!("updated {event} {}", matcher.unwrap_or("*")));
-                    }
+                }
+                found = true;
+                // Everything setup manages, so an older entry is brought up to
+                // date; the user's own additions stay.
+                let managed =
+                    json!({ "type": "command", "command": command, "timeout": hook.timeout });
+                let was = h.clone();
+                for (key, value) in managed.as_object().expect("an object") {
+                    h[key] = value.clone();
+                }
+                h.as_object_mut().expect("has a command").remove("async");
+                if *h != was {
+                    changes.push(format!("updated {event} {}", matcher.unwrap_or("*")));
                 }
             }
         }
         if !found {
-            let mut entry =
-                json!({ "type": "command", "command": command, "timeout": hook.timeout });
-            if hook.background {
-                entry["async"] = json!(true);
-            }
+            let entry = json!({ "type": "command", "command": command, "timeout": hook.timeout });
             let group = match matcher {
                 Some(m) => json!({ "matcher": m, "hooks": [entry] }),
                 None => json!({ "hooks": [entry] }),
@@ -387,14 +370,8 @@ fn settings_under(
     Some(PathBuf::from(home).join(".claude").join("settings.json"))
 }
 
-/// `attention setup [--codex] [--plan] [--settings FILE] [--root DIR]`.
-pub fn setup(
-    path: &Path,
-    hooks: &[Hook],
-    exe: &str,
-    options: &str,
-    plan: bool,
-) -> Result<String, String> {
+/// `attention setup [--plan] [--settings FILE] [--root DIR]`.
+pub fn setup(path: &Path, exe: &str, options: &str, plan: bool) -> Result<String, String> {
     let original = match fs::read_to_string(path) {
         Ok(t) => Some(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -405,7 +382,7 @@ pub fn setup(
             .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?,
         None => json!({}),
     };
-    let changes = install(&mut settings, hooks, exe, options)
+    let changes = install(&mut settings, exe, options)
         .map_err(|e| format!("{}: {e}; nothing changed", path.display()))?;
     if changes.is_empty() {
         return Ok(format!("{}: hooks already installed", path.display()));
@@ -567,9 +544,9 @@ mod tests {
         let mut s = json!({ "model": "sonnet", "hooks": {
             "Stop": [{ "hooks": [{ "type": "command", "command": "C:/tools/other-tool.exe hook stop" }] }],
             "Notification": [{ "matcher": "", "hooks": [{ "type": "command", "command": "beep" }] }] } });
-        let first = install(&mut s, HOOKS, "C:/bin/attention.exe", "").unwrap();
+        let first = install(&mut s, "C:/bin/attention.exe", "").unwrap();
         assert_eq!(first.len(), 3);
-        assert!(install(&mut s, HOOKS, "C:/bin/attention.exe", "")
+        assert!(install(&mut s, "C:/bin/attention.exe", "")
             .unwrap()
             .is_empty());
         assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
@@ -579,7 +556,7 @@ mod tests {
             "C:/tools/other-tool.exe hook stop"
         );
         assert_eq!(s.as_object().unwrap().keys().next().unwrap(), "model");
-        let moved = install(&mut s, HOOKS, "D:/new/attention.exe", "").unwrap();
+        let moved = install(&mut s, "D:/new/attention.exe", "").unwrap();
         assert_eq!(moved.len(), 3);
         assert!(moved.iter().all(|c| c.starts_with("updated")));
     }
@@ -598,7 +575,7 @@ mod tests {
             .map(|c| json!({ "hooks": [{ "type": "command", "command": c }] }))
             .collect();
         let mut s = json!({ "hooks": { "Stop": entries } });
-        install(&mut s, HOOKS, "/bin/attention", "").unwrap();
+        install(&mut s, "/bin/attention", "").unwrap();
         for (i, c) in theirs.iter().enumerate() {
             assert_eq!(s["hooks"]["Stop"][i]["hooks"][0]["command"], *c);
         }
@@ -609,11 +586,23 @@ mod tests {
             "'/a b/attention' hook stop",
         ] {
             let mut s = json!({ "hooks": { "Stop": [{ "hooks": [{ "command": old }] }] } });
-            install(&mut s, HOOKS, "/bin/attention", " --root /r").unwrap();
+            install(&mut s, "/bin/attention", " --root /r").unwrap();
             assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
             let command = &s["hooks"]["Stop"][0]["hooks"][0]["command"];
             assert_eq!(command, "/bin/attention hook stop --root /r");
         }
+        // Timeout and execution mode too; the user's own keys stay.
+        let old = json!({ "type": "command", "command": "attention hook stop",
+            "timeout": 15, "async": true, "statusMessage": "mine" });
+        let mut s = json!({ "hooks": { "Stop": [{ "hooks": [old] }] } });
+        let changed = install(&mut s, "attention", "").unwrap();
+        assert!(changed.contains(&"updated Stop *".to_string()));
+        assert_eq!(
+            s["hooks"]["Stop"][0]["hooks"][0],
+            json!({ "type": "command", "command": "attention hook stop",
+                "timeout": 5, "statusMessage": "mine" })
+        );
+        assert!(install(&mut s, "attention", "").unwrap().is_empty());
     }
 
     #[test]
@@ -629,14 +618,14 @@ mod tests {
             "{ not json",
         ] {
             fs::write(&path, text).unwrap();
-            assert!(setup(&path, HOOKS, "attention", "", false).is_err());
+            assert!(setup(&path, "attention", "", false).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "nothing else");
         }
         fs::write(&path, r#"{"first": 1}"#).unwrap();
-        setup(&path, HOOKS, "attention", "", false).unwrap();
+        setup(&path, "attention", "", false).unwrap();
         let second = fs::read_to_string(&path).unwrap();
-        setup(&path, HOOKS, "/new/attention", "", false).unwrap();
+        setup(&path, "/new/attention", "", false).unwrap();
         let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
         assert_eq!(read("hooks.json.attention-bak"), r#"{"first": 1}"#);
         assert_eq!(read("hooks.json.attention-bak.1"), second);
@@ -648,15 +637,15 @@ mod tests {
         let root = temp_root("setup");
         let path = root.join("settings.json");
         fs::write(&path, "\u{feff}{\"theme\": \"dark\"}").unwrap();
-        let plan = setup(&path, HOOKS, "attention", "", true).unwrap();
+        let plan = setup(&path, "attention", "", true).unwrap();
         assert!(plan.starts_with("would change"));
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "\u{feff}{\"theme\": \"dark\"}"
         );
-        setup(&path, HOOKS, "attention", "", false).unwrap();
+        setup(&path, "attention", "", false).unwrap();
         assert!(root.join("settings.json.attention-bak").exists());
-        assert!(setup(&path, HOOKS, "attention", "", false)
+        assert!(setup(&path, "attention", "", false)
             .unwrap()
             .ends_with("already installed"));
     }
@@ -674,7 +663,7 @@ mod tests {
         let root = temp_root("posix");
         let path = root.join("home").join(".claude").join("settings.json");
         let exe = "/Users/pat/.cargo/bin/attention";
-        setup(&path, HOOKS, exe, "", false).unwrap();
+        setup(&path, exe, "", false).unwrap();
         let s: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             s["hooks"]["Stop"][0]["hooks"][0]["command"],
@@ -684,12 +673,12 @@ mod tests {
             s["hooks"]["Notification"][0]["hooks"][0]["command"],
             format!("{exe} hook notification")
         );
-        assert!(setup(&path, HOOKS, exe, "", false)
+        assert!(setup(&path, exe, "", false)
             .unwrap()
             .ends_with("already installed"));
         // Moving the binary (e.g. to /usr/local/bin) updates in place.
         let mut v = s.clone();
-        let moved = install(&mut v, HOOKS, "/usr/local/bin/attention", "").unwrap();
+        let moved = install(&mut v, "/usr/local/bin/attention", "").unwrap();
         assert!(moved.len() == 3 && moved.iter().all(|c| c.starts_with("updated")));
     }
 

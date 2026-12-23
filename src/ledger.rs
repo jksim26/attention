@@ -172,6 +172,10 @@ fn inferred() -> String {
     "inferred_by_agent".into()
 }
 
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -205,9 +209,9 @@ pub struct Ledger {
     /// Expectation id -> when it was last checked and since when it fails.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expectations: BTreeMap<String, expect::State>,
-    /// Codex usage-limit state per Codex home and account.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub codex: Vec<codex::Quota>,
+    /// Codex usage limits and how far Codex's logs were read.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub codex_usage: codex::Usage,
 }
 
 impl Ledger {

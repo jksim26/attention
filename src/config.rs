@@ -54,6 +54,8 @@ pub struct Config {
     pub morning_report_at: Option<NaiveTime>,
     /// Plain-code expectation checks (`expect.rs`).
     pub expectations: Vec<Expectation>,
+    /// Codex homes whose session logs are read for usage limits; empty is off.
+    pub codex_homes: Vec<PathBuf>,
     pub orca: String,
     /// lucid-dream's store, read only, for Claude session numbers.
     pub lucid_root: Option<PathBuf>,
@@ -88,6 +90,7 @@ impl Default for Config {
             ],
             morning_report_at: None,
             expectations: Vec::new(),
+            codex_homes: Vec::new(),
             orca: "orca".into(),
             lucid_root: None,
             from_file: false,
@@ -142,6 +145,8 @@ struct File {
     morning_report_at: Option<String>,
     #[serde(default)]
     expectations: Vec<Expectation>,
+    #[serde(default)]
+    codex_homes: Vec<PathBuf>,
 }
 
 impl Config {
@@ -177,6 +182,12 @@ impl Config {
             }
         }
         expect::validate(&f.expectations)?;
+        if let Some(h) = f.codex_homes.iter().find(|h| !h.is_absolute()) {
+            return Err(format!(
+                "codex_homes: {} is not an absolute path",
+                h.display()
+            ));
+        }
         let morning_report_at = match f.morning_report_at.as_deref() {
             Some(t) => parse_hhmm(t)?,
             None => None,
@@ -209,6 +220,7 @@ impl Config {
                 .unwrap_or(d.oauth_redirect_prefixes),
             morning_report_at,
             expectations: f.expectations,
+            codex_homes: f.codex_homes,
             orca: d.orca,
             lucid_root: None,
             from_file: false,
@@ -311,6 +323,7 @@ set \"user\": \"{name}\" in config.json or they are treated as agent-owned.",
             "oauth": { "resource": self.oauth_resource, "redirect_prefixes": self.oauth_redirect_prefixes },
             "morning_report_at": self.morning_report_at.map(|t| t.format("%H:%M").to_string()),
             "expectations": self.expectations,
+            "codex_homes": self.codex_homes,
         }))
         .unwrap_or_default()
     }

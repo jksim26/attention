@@ -32,8 +32,7 @@ const USAGE: &str = "\
 attention: tells the user, through their main agent, when agent work went stale or needs them
 
   attention setup [--plan] [--settings FILE]   install the Claude Code hooks (idempotent)
-  attention setup --codex [--plan]             install the Codex usage-limit hooks (idempotent)
-  attention hook notification|stop|codex       Claude Code or Codex hook (reads stdin, never fails)
+  attention hook notification|stop             Claude Code hook (reads stdin, never fails)
   attention tick [--dry-run]                   one pass: sensors, digest, timers, escalation
   attention mcp                                MCP over stdio
   attention serve [--bind ADDR]                MCP over HTTP at /mcp, the OAuth door if
@@ -47,7 +46,7 @@ attention: tells the user, through their main agent, when agent work went stale 
 
 Options: --root DIR (else ATTENTION_ROOT, else ~/.attention)
 Config: <root>/config.json (roles, wake channel, thresholds, digest, oauth, morning_report_at,
-  expectations); see docs/phase-2-spec.md and docs/phase-3-spec.md
+  expectations, codex_homes); see docs/phase-2-spec.md, docs/phase-3-spec.md, docs/codex-usage.md
 Environment (overrides the file): ATTENTION_TOKEN (serve bearer token, 16+ characters),
   ATTENTION_QUIET, ATTENTION_PERMISSION_MIN, ATTENTION_IDLE_MIN, ATTENTION_ORCA_MIN,
   ATTENTION_ORCA_WAIT_MIN, ATTENTION_OWNER_GRACE_MIN, ATTENTION_ORCA (orca),
@@ -139,33 +138,22 @@ fn hook(mut args: Vec<String>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let input: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let now = Utc::now();
-    if args.first().is_some_and(|a| a == "codex") {
-        let home = codex::home().ok_or("no home folder")?;
-        return codex::on_hook(store.root(), &home, &input, now);
-    }
     let config = Config::load(store.root())?;
     match args.first().map(String::as_str) {
         Some("notification") => claude::on_notification(&store, &config, &input, now),
         Some("stop") => claude::on_stop(&store, &config, &input, now),
-        _ => Err("usage: attention hook notification|stop|codex".into()),
+        _ => Err("usage: attention hook notification|stop".into()),
     }
 }
 
 fn cmd_setup(mut args: Vec<String>) -> Result<(), String> {
     let plan = flag(&mut args, "--plan");
-    let codex = flag(&mut args, "--codex");
-    // Codex runs hooks with cmd.exe on Windows, Claude Code with bash.
-    let quote = if codex && cfg!(windows) {
-        shell::quote_cmd
-    } else {
-        shell::quote_posix
-    };
-    let word = |path: PathBuf| {
+    let word = |path: PathBuf| -> Result<String, String> {
         let path = path.to_str().ok_or("a path is not valid Unicode")?;
         if cfg!(windows) {
-            quote(&path.replace('\\', "/"))
+            Ok(shell::quote(&path.replace('\\', "/")))
         } else {
-            quote(path)
+            Ok(shell::quote(path))
         }
     };
     // A hook sees neither the server's --root nor its environment or folder.
@@ -176,18 +164,13 @@ fn cmd_setup(mut args: Vec<String>) -> Result<(), String> {
         }
         None => String::new(),
     };
-    let (hooks, default_path) = if codex {
-        (codex::HOOKS, codex::home().map(|h| h.join("hooks.json")))
-    } else {
-        (claude::HOOKS, claude::settings_path())
-    };
     let path = take(&mut args, "--settings")
         .map(PathBuf::from)
-        .or(default_path)
+        .or_else(claude::settings_path)
         .ok_or("no home folder; pass --settings")?;
     no_more(&args)?;
     let exe = word(std::env::current_exe().map_err(|e| e.to_string())?)?;
-    println!("{}", claude::setup(&path, hooks, &exe, &options, plan)?);
+    println!("{}", claude::setup(&path, &exe, &options, plan)?);
     Ok(())
 }
 

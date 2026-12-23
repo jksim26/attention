@@ -9,7 +9,7 @@ config (`<root>/config.json`), never code.
   commitments, decisions and waits; computed priority (deadline, urgent,
   money/risk, goal link, wait age); stated vs inferred origin; one-call
   strike-out; a report cursor for a daily brief.
-- Sensors: Claude Code `Notification`/`Stop` hooks, Codex usage-limit hooks
+- Sensors: Claude Code `Notification`/`Stop` hooks, Codex usage limits
   ([details](docs/codex-usage.md)), Orca bot items, and
   expectation checks (a file exists, is fresh, contains a line, a command
   exits 0).
@@ -115,10 +115,6 @@ attention setup
 
 Run it again if you move the binary. If the server uses a `--root` other than
 the default, pass the same `--root` here too.
-
-If you use Codex, `attention setup --codex` adds hooks that alert you once
-when Codex runs out of usage and once when it is back; trust them with `/hooks`
-in Codex afterwards. See [docs/codex-usage.md](docs/codex-usage.md).
 
 ### 4. Run the server
 
@@ -240,12 +236,18 @@ Check types: `file_exists`, `file_max_age_min`, `file_contains` (plain
 substring) and `command` (an argv that must exit 0, `timeout_sec` default
 30). Use absolute paths. Details: [Phase 3 spec, section 3](docs/phase-3-spec.md#3-expectation-checks).
 
+### 9. Codex usage limits
+
+With `"codex_homes": ["/home/me/.codex"]` (absolute paths), Attention tells
+you once when Codex runs out of usage and once when it works again. It reads
+Codex's session logs and installs nothing in Codex. See
+[docs/codex-usage.md](docs/codex-usage.md).
+
 ## Commands
 
 ```
 attention setup [--plan] [--settings FILE]   install the Claude Code hooks (idempotent)
-attention setup --codex [--plan]             install the Codex usage-limit hooks (idempotent)
-attention hook notification|stop|codex       Claude Code or Codex hook (reads stdin, never fails)
+attention hook notification|stop             Claude Code hook (reads stdin, never fails)
 attention tick [--dry-run]                   one pass: sensors, checks, digest, morning report, escalation
 attention mcp                                MCP over stdio
 attention serve [--bind ADDR]                MCP over HTTP, the OAuth door if configured, a tick every 60 s
@@ -266,8 +268,7 @@ Every command takes `--root DIR`.
 2. Remove the Claude Code hooks: restore `~/.claude/settings.json.attention-bak`
    if nothing else changed since `attention setup`, or delete the hook
    entries whose command runs `attention hook notification` or
-   `attention hook stop` from `~/.claude/settings.json`. For Codex, see
-   [docs/codex-usage.md](docs/codex-usage.md#remove).
+   `attention hook stop` from `~/.claude/settings.json`.
 3. Remove the MCP server from each agent (`claude mcp remove attention`,
    or the client's settings), and the promise-capture rule from its
    instructions.
@@ -278,4 +279,4 @@ To roll back to an older build, check out its commit and rebuild (or
 `cargo install --git https://github.com/jksim26/attention --rev <commit>`).
 The ledger stays readable by older builds; they ignore and drop the keys
 they do not know. Older builds reject config keys they do not know, so
-remove `morning_report_at` and `expectations` before going back to Phase 2.
+remove `morning_report_at`, `expectations` and `codex_homes` before going back.
