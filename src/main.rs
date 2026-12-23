@@ -15,6 +15,7 @@ mod orca;
 mod priority;
 mod rule;
 mod serve;
+mod shell;
 mod tools;
 
 use std::io::{BufRead, Read, Write};
@@ -31,7 +32,7 @@ const USAGE: &str = "\
 attention: tells the user, through their main agent, when agent work went stale or needs them
 
   attention setup [--plan] [--settings FILE]   install the Claude Code hooks (idempotent)
-  attention setup --codex [--plan]             install the Codex usage-limit hook (idempotent)
+  attention setup --codex [--plan]             install the Codex usage-limit hooks (idempotent)
   attention hook notification|stop|codex       Claude Code or Codex hook (reads stdin, never fails)
   attention tick [--dry-run]                   one pass: sensors, digest, timers, escalation
   attention mcp                                MCP over stdio
@@ -132,17 +133,20 @@ fn no_more(args: &[String]) -> Result<(), String> {
 
 fn hook(mut args: Vec<String>) -> Result<(), String> {
     let store = store(&mut args)?;
-    let config = Config::load(store.root())?;
     let mut text = String::new();
     std::io::stdin()
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())?;
     let input: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let now = Utc::now();
+    if args.first().is_some_and(|a| a == "codex") {
+        let home = codex::home().ok_or("no home folder")?;
+        return codex::on_hook(store.root(), &home, &input, now);
+    }
+    let config = Config::load(store.root())?;
     match args.first().map(String::as_str) {
         Some("notification") => claude::on_notification(&store, &config, &input, now),
         Some("stop") => claude::on_stop(&store, &config, &input, now),
-        Some("codex") => codex::on_model_request(&store, &config, &input, now),
         _ => Err("usage: attention hook notification|stop|codex".into()),
     }
 }
@@ -150,13 +154,30 @@ fn hook(mut args: Vec<String>) -> Result<(), String> {
 fn cmd_setup(mut args: Vec<String>) -> Result<(), String> {
     let plan = flag(&mut args, "--plan");
     let codex = flag(&mut args, "--codex");
-    // A hook sees neither the server's --root nor its environment.
+    // Codex runs hooks with cmd.exe on Windows, Claude Code with bash.
+    let quote = if codex && cfg!(windows) {
+        shell::quote_cmd
+    } else {
+        shell::quote_posix
+    };
+    let word = |path: PathBuf| {
+        let path = path.to_str().ok_or("a path is not valid Unicode")?;
+        if cfg!(windows) {
+            quote(&path.replace('\\', "/"))
+        } else {
+            quote(path)
+        }
+    };
+    // A hook sees neither the server's --root nor its environment or folder.
     let options = match take(&mut args, "--root") {
-        Some(root) => format!(" --root \"{}\"", root.replace('\\', "/")),
+        Some(root) => {
+            let root = std::path::absolute(root).map_err(|e| e.to_string())?;
+            format!(" --root {}", word(root)?)
+        }
         None => String::new(),
     };
     let (hooks, default_path) = if codex {
-        (codex::HOOKS, codex::hooks_path())
+        (codex::HOOKS, codex::home().map(|h| h.join("hooks.json")))
     } else {
         (claude::HOOKS, claude::settings_path())
     };
@@ -165,15 +186,7 @@ fn cmd_setup(mut args: Vec<String>) -> Result<(), String> {
         .or(default_path)
         .ok_or("no home folder; pass --settings")?;
     no_more(&args)?;
-    let exe = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let exe = if exe.contains(' ') {
-        format!("\"{exe}\"")
-    } else {
-        exe
-    };
+    let exe = word(std::env::current_exe().map_err(|e| e.to_string())?)?;
     println!("{}", claude::setup(&path, hooks, &exe, &options, plan)?);
     Ok(())
 }

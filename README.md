@@ -9,7 +9,7 @@ config (`<root>/config.json`), never code.
   commitments, decisions and waits; computed priority (deadline, urgent,
   money/risk, goal link, wait age); stated vs inferred origin; one-call
   strike-out; a report cursor for a daily brief.
-- Sensors: Claude Code `Notification`/`Stop` hooks, a Codex usage-limit hook
+- Sensors: Claude Code `Notification`/`Stop` hooks, Codex usage-limit hooks
   ([details](docs/codex-usage.md)), Orca bot items, and
   expectation checks (a file exists, is fresh, contains a line, a command
   exits 0).
@@ -106,7 +106,7 @@ If you use Claude Code, `attention setup` adds `Notification` and `Stop`
 hooks to `~/.claude/settings.json` (found from `USERPROFILE` on Windows,
 `HOME` on macOS and Linux), so a session waiting on you becomes a loop. It
 keeps your other hooks, is safe to run twice, and backs up the old file to
-`settings.json.attention-bak`.
+`settings.json.attention-bak` (then `.attention-bak.1` and so on).
 
 ```sh
 attention setup --plan      # preview
@@ -116,8 +116,8 @@ attention setup
 Run it again if you move the binary. If the server uses a `--root` other than
 the default, pass the same `--root` here too.
 
-If you use Codex, `attention setup --codex` adds a hook that alerts you once
-when Codex runs out of usage and once when it is back; trust it with `/hooks`
+If you use Codex, `attention setup --codex` adds hooks that alert you once
+when Codex runs out of usage and once when it is back; trust them with `/hooks`
 in Codex afterwards. See [docs/codex-usage.md](docs/codex-usage.md).
 
 ### 4. Run the server
@@ -244,7 +244,7 @@ substring) and `command` (an argv that must exit 0, `timeout_sec` default
 
 ```
 attention setup [--plan] [--settings FILE]   install the Claude Code hooks (idempotent)
-attention setup --codex [--plan]             install the Codex usage-limit hook (idempotent)
+attention setup --codex [--plan]             install the Codex usage-limit hooks (idempotent)
 attention hook notification|stop|codex       Claude Code or Codex hook (reads stdin, never fails)
 attention tick [--dry-run]                   one pass: sensors, checks, digest, morning report, escalation
 attention mcp                                MCP over stdio
